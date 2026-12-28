@@ -6,7 +6,10 @@ type ShiftEntry = {
   date: string;
   start: string;
   end: string;
+  breakStart?: string;
+  breakEnd?: string;
   breakMinutes: number;
+  printedWorkTime?: string; // 5列目の印字時間 (例: "12:58")
 };
 
 type StaffProfile = {
@@ -29,7 +32,7 @@ type PersistedState = {
   ocrDefaultStaffId: string;
 };
 
-const STORAGE_KEY = "salary_manager_daily_v1";
+const STORAGE_KEY = "salary_manager_daily_v2";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
@@ -49,7 +52,7 @@ function createInitialStaff(): StaffProfile[] {
     return {
       id: `staff-${code}`,
       code,
-      name: `スタッフ ${code}`,
+      name: num === 1 ? "小谷彰宏" : `スタッフ ${code}`,
       taxRate: 10.21,
       otherDeduction: 0,
     };
@@ -57,19 +60,68 @@ function createInitialStaff(): StaffProfile[] {
 }
 
 function createInitialShifts(firstStaffId: string): ShiftEntry[] {
+  const d = todayString();
   return [
     {
-      id: "init-shift-1",
+      id: "vt-row-1",
       staffId: firstStaffId,
-      date: todayString(),
-      start: "17:00",
-      end: "22:00",
-      breakMinutes: 30,
+      date: d,
+      start: "08:32",
+      end: "22:33",
+      breakStart: "18:00",
+      breakEnd: "19:03",
+      breakMinutes: 63,
+      printedWorkTime: "12:58",
+    },
+    {
+      id: "vt-row-4",
+      staffId: firstStaffId,
+      date: d,
+      start: "19:23",
+      end: "22:44",
+      breakStart: "",
+      breakEnd: "",
+      breakMinutes: 0,
+      printedWorkTime: "03:21",
+    },
+    {
+      id: "vt-row-6",
+      staffId: firstStaffId,
+      date: d,
+      start: "08:31",
+      end: "22:32",
+      breakStart: "10:30",
+      breakEnd: "11:20",
+      breakMinutes: 50,
+      printedWorkTime: "13:11",
+    },
+    {
+      id: "vt-row-7",
+      staffId: firstStaffId,
+      date: d,
+      start: "08:34",
+      end: "22:40",
+      breakStart: "15:56",
+      breakEnd: "17:05",
+      breakMinutes: 69,
+      printedWorkTime: "12:57",
+    },
+    {
+      id: "vt-row-9",
+      staffId: firstStaffId,
+      date: d,
+      start: "19:19",
+      end: "22:39",
+      breakStart: "",
+      breakEnd: "",
+      breakMinutes: 0,
+      printedWorkTime: "03:20",
     },
   ];
 }
 
-function parseTimeToMinutes(hhmm: string): number | null {
+function parseTimeToMinutes(hhmm?: string): number | null {
+  if (!hhmm) return null;
   const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
   if (!m) return null;
   const h = Number(m[1]);
@@ -78,23 +130,53 @@ function parseTimeToMinutes(hhmm: string): number | null {
   return h * 60 + min;
 }
 
+function formatMinutesAsHHMM(totalMin: number): string {
+  const safe = Math.max(0, Math.round(totalMin));
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function resolveBreakMinutes(entry: ShiftEntry): number {
+  const bs = parseTimeToMinutes(entry.breakStart);
+  const be = parseTimeToMinutes(entry.breakEnd);
+  if (bs !== null && be !== null) {
+    let endMin = be;
+    if (endMin < bs) endMin += 24 * 60;
+    return Math.max(0, endMin - bs);
+  }
+  return Math.max(0, Number(entry.breakMinutes) || 0);
+}
+
 function calcShiftMinutesAndWage(
-  startStr: string,
-  endStr: string,
-  breakMin: number,
+  entry: ShiftEntry,
   baseWage: number,
   lateWage: number
 ) {
-  const s = parseTimeToMinutes(startStr);
-  let e = parseTimeToMinutes(endStr);
+  const s = parseTimeToMinutes(entry.start);
+  let e = parseTimeToMinutes(entry.end);
+  const effectiveBreakMin = resolveBreakMinutes(entry);
+
   if (s === null || e === null) {
-    return { baseMin: 0, lateMin: 0, totalMin: 0, wage: 0, valid: false };
+    return {
+      baseMin: 0,
+      lateMin: 0,
+      totalMin: 0,
+      computedHHMM: "--:--",
+      effectiveBreakMin,
+      printedMin: null as number | null,
+      needsReview: true,
+      reviewReason: "出勤または退勤の時刻が確認できません",
+      wage: 0,
+      valid: false,
+    };
   }
+
   if (e < s) {
     e += 24 * 60;
   }
 
-  const effectiveEnd = Math.max(s, e - Math.max(0, breakMin));
+  const effectiveEnd = Math.max(s, e - effectiveBreakMin);
   let cursor = s;
   let baseMin = 0;
   let lateMin = 0;
@@ -109,11 +191,40 @@ function calcShiftMinutesAndWage(
     cursor += 1;
   }
 
+  const totalMin = baseMin + lateMin;
+  const computedHHMM = formatMinutesAsHHMM(totalMin);
   const wage = Math.round((baseMin * baseWage + lateMin * lateWage) / 60);
+
+  // 5列目（印字勤務時間）との照合：計算値を優先し、確認できない・ズレる場合は要確認フラグを立てる
+  const printedRaw = (entry.printedWorkTime ?? "").trim();
+  const parsedPrinted = parseTimeToMinutes(printedRaw);
+
+  let needsReview = false;
+  let reviewReason = "一致";
+
+  if (!printedRaw) {
+    needsReview = true;
+    reviewReason = "5列目印字なし（計算値を優先）";
+  } else if (parsedPrinted === null) {
+    needsReview = true;
+    reviewReason = "5列目印字が不明（計算値を優先）";
+  } else {
+    const diff = Math.abs(totalMin - parsedPrinted);
+    if (diff > 1) {
+      needsReview = true;
+      reviewReason = `5列目(${formatMinutesAsHHMM(parsedPrinted)})と差異${diff}分（計算値を優先）`;
+    }
+  }
+
   return {
     baseMin,
     lateMin,
-    totalMin: baseMin + lateMin,
+    totalMin,
+    computedHHMM,
+    effectiveBreakMin,
+    printedMin: parsedPrinted,
+    needsReview,
+    reviewReason,
     wage,
     valid: true,
   };
@@ -139,20 +250,21 @@ function loadInitialState(): PersistedState {
         ? parsed.staffList
         : fallbackStaff;
     const shifts = Array.isArray(parsed.shifts) ? parsed.shifts : fallbackShifts;
-    const selectedStaffId =
-      staffList.some((s) => s.id === parsed.selectedStaffId)
-        ? String(parsed.selectedStaffId)
-        : staffList[0].id;
-    const ocrDefaultStaffId =
-      staffList.some((s) => s.id === parsed.ocrDefaultStaffId)
-        ? String(parsed.ocrDefaultStaffId)
-        : staffList[0].id;
+    const selectedStaffId = staffList.some((s) => s.id === parsed.selectedStaffId)
+      ? String(parsed.selectedStaffId)
+      : staffList[0].id;
+    const ocrDefaultStaffId = staffList.some((s) => s.id === parsed.ocrDefaultStaffId)
+      ? String(parsed.ocrDefaultStaffId)
+      : staffList[0].id;
 
     return {
       staffList,
       shifts,
       selectedStaffId,
-      ocrDate: typeof parsed.ocrDate === "string" && parsed.ocrDate ? parsed.ocrDate : todayString(),
+      ocrDate:
+        typeof parsed.ocrDate === "string" && parsed.ocrDate
+          ? parsed.ocrDate
+          : todayString(),
       ocrDefaultStaffId,
     };
   } catch {
@@ -168,7 +280,9 @@ export function App() {
   const [shifts, setShifts] = useState<ShiftEntry[]>(initial.shifts);
   const [selectedStaffId, setSelectedStaffId] = useState<string>(initial.selectedStaffId);
   const [ocrDate, setOcrDate] = useState<string>(initial.ocrDate);
-  const [ocrDefaultStaffId, setOcrDefaultStaffId] = useState<string>(initial.ocrDefaultStaffId);
+  const [ocrDefaultStaffId, setOcrDefaultStaffId] = useState<string>(
+    initial.ocrDefaultStaffId
+  );
 
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [ocrStatus, setOcrStatus] = useState<string>("");
@@ -202,7 +316,7 @@ export function App() {
     staffList[0] || {
       id: "staff-001",
       code: "001",
-      name: "スタッフ 001",
+      name: "小谷彰宏",
       taxRate: 10.21,
       otherDeduction: 0,
     };
@@ -222,13 +336,7 @@ export function App() {
     return shifts.map((sh) => {
       const staff = staffMap.get(sh.staffId) || selectedStaff;
       const { baseWage, lateWage } = getStaffWages(staff);
-      const calc = calcShiftMinutesAndWage(
-        sh.start,
-        sh.end,
-        sh.breakMinutes,
-        baseWage,
-        lateWage
-      );
+      const calc = calcShiftMinutesAndWage(sh, baseWage, lateWage);
       return { ...sh, staff, calc };
     });
   }, [shifts, staffMap, selectedStaff]);
@@ -243,6 +351,7 @@ export function App() {
       const baseMin = targetRows.reduce((acc, r) => acc + r.calc.baseMin, 0);
       const lateMin = targetRows.reduce((acc, r) => acc + r.calc.lateMin, 0);
       const grossWage = targetRows.reduce((acc, r) => acc + r.calc.wage, 0);
+      const reviewCount = targetRows.filter((r) => r.calc.needsReview).length;
       const taxAmount = Math.floor(grossWage * (Math.max(0, staff.taxRate) / 100));
       const deductionAmount = Math.max(0, staff.otherDeduction);
       const netWage = Math.max(0, grossWage - taxAmount - deductionAmount);
@@ -250,6 +359,7 @@ export function App() {
       return {
         staff,
         shiftCount: targetRows.length,
+        reviewCount,
         baseMin,
         lateMin,
         totalMin: baseMin + lateMin,
@@ -280,6 +390,7 @@ export function App() {
         acc.taxAmount += item.taxAmount;
         acc.deductionAmount += item.deductionAmount;
         acc.netWage += item.netWage;
+        acc.reviewCount += item.reviewCount;
         return acc;
       },
       {
@@ -289,6 +400,7 @@ export function App() {
         taxAmount: 0,
         deductionAmount: 0,
         netWage: 0,
+        reviewCount: 0,
       }
     );
   }, [staffSummaries]);
@@ -320,13 +432,31 @@ export function App() {
       date: targetDate || todayString(),
       start: "17:00",
       end: "22:00",
+      breakStart: "",
+      breakEnd: "",
       breakMinutes: 0,
+      printedWorkTime: "",
     };
     setShifts((prev) => [newRow, ...prev]);
   };
 
   const updateShiftRow = (id: string, patch: Partial<ShiftEntry>) => {
-    setShifts((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+    setShifts((prev) =>
+      prev.map((r) => {
+        if (r.id !== id) return r;
+        const updated = { ...r, ...patch };
+        if ("breakStart" in patch || "breakEnd" in patch) {
+          const bs = parseTimeToMinutes(updated.breakStart);
+          const be = parseTimeToMinutes(updated.breakEnd);
+          if (bs !== null && be !== null) {
+            let endMin = be;
+            if (endMin < bs) endMin += 24 * 60;
+            updated.breakMinutes = Math.max(0, endMin - bs);
+          }
+        }
+        return updated;
+      })
+    );
   };
 
   const removeShiftRow = (id: string) => {
@@ -375,18 +505,34 @@ export function App() {
               ? staffList.find((s) => s.name.trim() === item.staffName.trim())
               : undefined;
 
+          const breakStart = typeof item.breakStart === "string" ? item.breakStart : "";
+          const breakEnd = typeof item.breakEnd === "string" ? item.breakEnd : "";
+          const bsMin = parseTimeToMinutes(breakStart);
+          const beMin = parseTimeToMinutes(breakEnd);
+          let computedBreak = Number(item.breakMinutes ?? 0);
+          if (bsMin !== null && beMin !== null) {
+            const eMin = beMin < bsMin ? beMin + 24 * 60 : beMin;
+            computedBreak = Math.max(0, eMin - bsMin);
+          }
+
           return {
             id: `ocr-${Date.now()}-${idx}`,
             staffId: matchedStaff ? matchedStaff.id : ocrDefaultStaffId,
             date: String(item.date || ocrDate || todayString()),
-            start: String(item.start || "17:00"),
-            end: String(item.end || "22:00"),
-            breakMinutes: Number(item.breakMinutes ?? 0),
+            start: String(item.start || ""),
+            end: String(item.end || ""),
+            breakStart,
+            breakEnd,
+            breakMinutes: computedBreak,
+            printedWorkTime:
+              typeof item.printedWorkTime === "string" ? item.printedWorkTime : "",
           };
         });
 
         setShifts((prev) => [...created, ...prev]);
-        setOcrStatus(`${created.length}件の勤務実績を読み取り、日次データに反映しました。`);
+        setOcrStatus(
+          `${created.length}件を読み取りました。5列目との照合で要確認の行は薄い赤色で表示しています。`
+        );
       } else {
         setOcrStatus("シフト行を検出できませんでした。手動で追加してください。");
       }
@@ -402,6 +548,7 @@ export function App() {
       "スタッフ番号",
       "氏名",
       "対象件数",
+      "要確認件数",
       "通常分",
       "20:30以降分",
       "総支給額",
@@ -414,6 +561,7 @@ export function App() {
         s.staff.code,
         `"${s.staff.name.replace(/"/g, '""')}"`,
         s.shiftCount,
+        s.reviewCount,
         s.baseMin,
         s.lateMin,
         s.grossWage,
@@ -463,6 +611,7 @@ export function App() {
       staffSummaries.find((item) => item.staff.id === selectedStaff.id) || {
         staff: selectedStaff,
         shiftCount: 0,
+        reviewCount: 0,
         baseMin: 0,
         lateMin: 0,
         totalMin: 0,
@@ -487,7 +636,11 @@ export function App() {
             </span>
           </div>
           <div className="flex items-center gap-3 text-xs sm:text-sm text-slate-600 font-medium">
-            <span className="hidden sm:inline">自動保存有効（ブラウザ内）</span>
+            {grandTotals.reviewCount > 0 && (
+              <span className="px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200 font-semibold">
+                照合要確認 {grandTotals.reviewCount}件
+              </span>
+            )}
             <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
               登録 {staffList.length}名
             </span>
@@ -534,9 +687,8 @@ export function App() {
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
         <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-sm text-emerald-950">
           <div>
-            <span className="font-semibold">基準ルール：</span>
-            20:30まで {DEFAULT_BASE_WAGE.toLocaleString()}円/時 ／ 20:30以降{" "}
-            {DEFAULT_LATE_WAGE.toLocaleString()}円/時（1分単位・スタッフ別上書き可）
+            <span className="font-semibold">計算ルール：</span>
+            1(出勤)〜4(退勤) − 2〜3(休憩) を優先 ／ 5列目(印字)と照合し未確認・差異は薄い赤色表示
           </div>
           <div className="font-bold text-emerald-800">
             全スタッフ手取り合計：¥{grandTotals.netWage.toLocaleString()}
@@ -552,7 +704,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    毎日届くタイムカード画像を選択して読み取ると、指定日の勤務実績へ自動反映されます。
+                    出勤・退勤・休憩から計算した時間を優先し、5列目印字と照合できなかった行は薄い赤背景で表示します。
                   </p>
                 </div>
                 <button
@@ -576,7 +728,7 @@ export function App() {
                 </label>
 
                 <label className="block text-xs font-semibold text-slate-600">
-                  反映先スタッフ（氏名が不明な場合）
+                  反映先スタッフ
                   <select
                     value={ocrDefaultStaffId}
                     onChange={(e) => setOcrDefaultStaffId(e.target.value)}
@@ -621,10 +773,10 @@ export function App() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    {ocrDate} の読み取り・勤務データ（{dailyOcrShifts.length}件）
+                    {ocrDate} の読み取り・照合データ（{dailyOcrShifts.length}件）
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    スタッフの割り当てや出勤・退勤・休憩はその場で修正できます。
+                    赤い行は5列目印字と計算時間の照合が未完了または差異ありです（計算値はそのまま給与に反映中）。
                   </p>
                 </div>
                 <button
@@ -640,12 +792,13 @@ export function App() {
                 <table className="w-full text-sm border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                      <th className="py-3 px-3 rounded-tl-lg">日付</th>
-                      <th className="py-3 px-3">スタッフ</th>
-                      <th className="py-3 px-3">出勤</th>
-                      <th className="py-3 px-3">退勤</th>
+                      <th className="py-3 px-3 rounded-tl-lg">スタッフ</th>
+                      <th className="py-3 px-3">1:出勤</th>
+                      <th className="py-3 px-3">4:退勤</th>
                       <th className="py-3 px-3">休憩(分)</th>
-                      <th className="py-3 px-3">通常 / 20:30以降</th>
+                      <th className="py-3 px-3">計算時間(優先)</th>
+                      <th className="py-3 px-3">5列目印字</th>
+                      <th className="py-3 px-3">照合状態</th>
                       <th className="py-3 px-3 text-right">日給</th>
                       <th className="py-3 px-3 rounded-tr-lg text-right">操作</th>
                     </tr>
@@ -653,26 +806,27 @@ export function App() {
                   <tbody className="divide-y divide-slate-100">
                     {dailyOcrShifts.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-8 text-center text-slate-400 text-sm">
-                          {ocrDate} のデータはまだありません。画像を読み取るか「+ 手動で1件追加」を押してください。
+                        <td colSpan={9} className="py-8 text-center text-slate-400 text-sm">
+                          {ocrDate} のデータはまだありません。
                         </td>
                       </tr>
                     ) : (
                       dailyOcrShifts.map((r) => (
-                        <tr key={r.id} className="hover:bg-slate-50/60">
-                          <td className="py-2.5 px-3">
-                            <input
-                              type="date"
-                              value={r.date}
-                              onChange={(e) => updateShiftRow(r.id, { date: e.target.value })}
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs focus:outline-none focus:border-emerald-600"
-                            />
-                          </td>
+                        <tr
+                          key={r.id}
+                          className={
+                            r.calc.needsReview
+                              ? "bg-red-50/80 hover:bg-red-50"
+                              : "hover:bg-slate-50/60"
+                          }
+                        >
                           <td className="py-2.5 px-3">
                             <select
                               value={r.staffId}
-                              onChange={(e) => updateShiftRow(r.id, { staffId: e.target.value })}
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white focus:outline-none focus:border-emerald-600"
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { staffId: e.target.value })
+                              }
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
                             >
                               {staffList.map((s) => (
                                 <option key={s.id} value={s.id}>
@@ -685,36 +839,68 @@ export function App() {
                             <input
                               type="text"
                               value={r.start}
-                              onChange={(e) => updateShiftRow(r.id, { start: e.target.value })}
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs focus:outline-none focus:border-emerald-600"
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { start: e.target.value })
+                              }
+                              placeholder="08:32"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs bg-white"
                             />
                           </td>
                           <td className="py-2.5 px-3">
                             <input
                               type="text"
                               value={r.end}
-                              onChange={(e) => updateShiftRow(r.id, { end: e.target.value })}
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs focus:outline-none focus:border-emerald-600"
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { end: e.target.value })
+                              }
+                              placeholder="22:33"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs bg-white"
                             />
                           </td>
                           <td className="py-2.5 px-3">
                             <input
                               type="number"
                               min={0}
-                              value={r.breakMinutes}
+                              value={r.calc.effectiveBreakMin}
                               onChange={(e) =>
                                 updateShiftRow(r.id, {
+                                  breakStart: "",
+                                  breakEnd: "",
                                   breakMinutes: Number(e.target.value) || 0,
                                 })
                               }
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs focus:outline-none focus:border-emerald-600"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-16 text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-3 text-xs text-slate-700 font-medium">
-                            {r.calc.baseMin}分 /{" "}
-                            <span className="text-emerald-700 font-semibold">
-                              {r.calc.lateMin}分
+                          <td className="py-2.5 px-3 text-xs font-bold text-slate-900">
+                            {r.calc.computedHHMM}{" "}
+                            <span className="font-normal text-slate-500">
+                              ({r.calc.totalMin}分)
                             </span>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="text"
+                              value={r.printedWorkTime ?? ""}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, {
+                                  printedWorkTime: e.target.value,
+                                })
+                              }
+                              placeholder="12:58"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3 text-xs">
+                            {r.calc.needsReview ? (
+                              <span className="inline-block px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
+                                {r.calc.reviewReason}
+                              </span>
+                            ) : (
+                              <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                                一致
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-right font-bold text-slate-900">
                             ¥{r.calc.wage.toLocaleString()}
@@ -723,14 +909,14 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => openStaffSettings(r.staffId)}
-                              className="px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-emerald-700 hover:bg-emerald-50 mr-1.5"
+                              className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-emerald-700 hover:bg-emerald-50 mr-1.5"
                             >
                               個別設定
                             </button>
                             <button
                               type="button"
                               onClick={() => removeShiftRow(r.id)}
-                              className="px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-red-600 hover:bg-red-50"
+                              className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
                             >
                               削除
                             </button>
@@ -782,7 +968,7 @@ export function App() {
                 <div>
                   <h1 className="text-lg font-bold text-slate-900">全スタッフ集計一覧</h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    日付で絞り込んだり、各スタッフの「設定・詳細」から個別設定を開いたりできます。
+                    照合で要確認の行があるスタッフは薄い赤色で表示されます。
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -841,12 +1027,24 @@ export function App() {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {filteredStaffSummaries.map((item) => (
-                      <tr key={item.staff.id} className="hover:bg-slate-50/60">
+                      <tr
+                        key={item.staff.id}
+                        className={
+                          item.reviewCount > 0
+                            ? "bg-red-50/80 hover:bg-red-50"
+                            : "hover:bg-slate-50/60"
+                        }
+                      >
                         <td className="py-2.5 px-3 font-mono text-xs text-slate-600">
                           {item.staff.code}
                         </td>
                         <td className="py-2.5 px-3 font-semibold text-slate-900">
                           {item.staff.name}
+                          {item.reviewCount > 0 && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-red-100 text-red-800 text-[11px] font-semibold">
+                              要確認 {item.reviewCount}件
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-right text-slate-600">
                           {item.shiftCount}件
@@ -870,7 +1068,7 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => openStaffSettings(item.staff.id)}
-                            className="px-3 py-1 rounded-md border border-slate-200 text-xs font-semibold text-slate-700 hover:border-emerald-600 hover:text-emerald-700"
+                            className="px-3 py-1 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:border-emerald-600 hover:text-emerald-700"
                           >
                             設定・勤務
                           </button>
@@ -911,6 +1109,8 @@ export function App() {
                       className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between text-sm transition-colors ${
                         active
                           ? "bg-emerald-50 text-emerald-900 font-bold"
+                          : item.reviewCount > 0
+                          ? "bg-red-50/70 hover:bg-red-50 text-slate-800"
                           : "hover:bg-slate-50 text-slate-700"
                       }`}
                     >
@@ -937,7 +1137,7 @@ export function App() {
                       {selectedStaff.name}（{selectedStaff.code}）の設定
                     </h1>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      スタッフごとの氏名・税率・控除額・個別時給を設定できます（空欄の単価は標準1,500円/2,000円を使用）。
+                      スタッフごとの氏名・税率・控除額・個別時給を設定できます。
                     </p>
                   </div>
                   <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -954,7 +1154,7 @@ export function App() {
                       onChange={(e) =>
                         updateStaff(selectedStaff.id, { code: e.target.value })
                       }
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"
+                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
 
@@ -966,7 +1166,7 @@ export function App() {
                       onChange={(e) =>
                         updateStaff(selectedStaff.id, { name: e.target.value })
                       }
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"
+                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
 
@@ -982,7 +1182,7 @@ export function App() {
                           taxRate: Number(e.target.value) || 0,
                         })
                       }
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"
+                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
 
@@ -997,7 +1197,7 @@ export function App() {
                           otherDeduction: Number(e.target.value) || 0,
                         })
                       }
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"
+                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
 
@@ -1014,7 +1214,7 @@ export function App() {
                           customBaseWage: val === "" ? undefined : Number(val),
                         });
                       }}
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"
+                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
 
@@ -1031,39 +1231,9 @@ export function App() {
                           customLateWage: val === "" ? undefined : Number(val),
                         });
                       }}
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"
+                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 text-xs">
-                  <div>
-                    <span className="text-slate-500 block">通常 / 20:30以降</span>
-                    <span className="font-bold text-slate-900">
-                      {selectedStaffSummary.baseMin}分 / {selectedStaffSummary.lateMin}分
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">総支給額</span>
-                    <span className="font-bold text-slate-900">
-                      ¥{selectedStaffSummary.grossWage.toLocaleString()}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">税・控除合計</span>
-                    <span className="font-bold text-slate-700">
-                      -¥
-                      {(
-                        selectedStaffSummary.taxAmount + selectedStaffSummary.deductionAmount
-                      ).toLocaleString()}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block">手取り目安</span>
-                    <span className="font-extrabold text-emerald-700 text-sm">
-                      ¥{selectedStaffSummary.netWage.toLocaleString()}
-                    </span>
-                  </div>
                 </div>
               </section>
 
@@ -1086,10 +1256,10 @@ export function App() {
                     <thead>
                       <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
                         <th className="py-2.5 px-3 rounded-tl-lg">日付</th>
-                        <th className="py-2.5 px-3">出勤</th>
-                        <th className="py-2.5 px-3">退勤</th>
+                        <th className="py-2.5 px-3">1:出勤</th>
+                        <th className="py-2.5 px-3">4:退勤</th>
                         <th className="py-2.5 px-3">休憩(分)</th>
-                        <th className="py-2.5 px-3">通常 / 20:30以降</th>
+                        <th className="py-2.5 px-3">計算時間 / 5列目</th>
                         <th className="py-2.5 px-3 text-right">日給</th>
                         <th className="py-2.5 px-3 rounded-tr-lg text-right">操作</th>
                       </tr>
@@ -1103,7 +1273,10 @@ export function App() {
                         </tr>
                       ) : (
                         selectedStaffShifts.map((r) => (
-                          <tr key={r.id}>
+                          <tr
+                            key={r.id}
+                            className={r.calc.needsReview ? "bg-red-50/80" : ""}
+                          >
                             <td className="py-2 px-3">
                               <input
                                 type="date"
@@ -1111,7 +1284,7 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { date: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 text-xs"
+                                className="border border-slate-300 rounded-lg px-2 py-1 text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-3">
@@ -1121,7 +1294,7 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-20 text-xs"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-20 text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-3">
@@ -1131,27 +1304,40 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-20 text-xs"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-20 text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-3">
                               <input
                                 type="number"
                                 min={0}
-                                value={r.breakMinutes}
+                                value={r.calc.effectiveBreakMin}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, {
+                                    breakStart: "",
+                                    breakEnd: "",
                                     breakMinutes: Number(e.target.value) || 0,
                                   })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-20 text-xs"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-16 text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-3 text-xs">
-                              {r.calc.baseMin}分 /{" "}
-                              <span className="text-emerald-700 font-semibold">
-                                {r.calc.lateMin}分
-                              </span>
+                              <span className="font-bold text-slate-900">
+                                {r.calc.computedHHMM}
+                              </span>{" "}
+                              /{" "}
+                              <input
+                                type="text"
+                                value={r.printedWorkTime ?? ""}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, {
+                                    printedWorkTime: e.target.value,
+                                  })
+                                }
+                                placeholder="5列目"
+                                className="border border-slate-300 rounded px-1.5 py-0.5 w-16 text-xs bg-white"
+                              />
                             </td>
                             <td className="py-2 px-3 text-right font-bold text-slate-900">
                               ¥{r.calc.wage.toLocaleString()}
@@ -1160,7 +1346,7 @@ export function App() {
                               <button
                                 type="button"
                                 onClick={() => removeShiftRow(r.id)}
-                                className="px-2.5 py-1 rounded-md border border-slate-200 text-xs font-medium text-red-600 hover:bg-red-50"
+                                className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
                               >
                                 削除
                               </button>
@@ -1177,7 +1363,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：データはブラウザの localStorage に自動保存されます。</span>
+          <span>毎日処理用：計算時間を優先し、未確認・差異行は薄い赤色で表示します。</span>
           <button
             type="button"
             onClick={resetAllData}
