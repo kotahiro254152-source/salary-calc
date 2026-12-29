@@ -15,6 +15,14 @@ type ShiftEntry = {
   handwrittenNote?: boolean;
 };
 
+type SavingsLog = {
+  id: string;
+  date: string;
+  type: "deposit" | "withdraw";
+  amount: number;
+  memo?: string;
+};
+
 type StaffProfile = {
   id: string;
   code: string;
@@ -23,6 +31,8 @@ type StaffProfile = {
   otherDeduction: number;
   customBaseWage?: number;
   customLateWage?: number;
+  transportPerTrip?: number; // 往復1回の交通費（円）
+  savingsLogs?: SavingsLog[]; // 貯金・引出の履歴
 };
 
 type PageKey = "ocr" | "all-staff" | "staff-settings";
@@ -37,14 +47,11 @@ type PersistedState = {
   ocrDefaultStaffId: string;
 };
 
-const STORAGE_KEY = "salary_manager_daily_v7";
+const STORAGE_KEY = "salary_manager_daily_v8";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
 
-/**
- * 全角数字・全角コロンを半角にし、"1018" や "１０：１８" や "930" を "10:18" / "09:30" に整形する
- */
 function normalizeTimeInput(raw: string): string {
   if (!raw) return "";
   const half = raw
@@ -117,6 +124,14 @@ function matchesPeriod(
   if (dayNum === null) return false;
   if (period === "first-half") return dayNum >= 1 && dayNum <= 15;
   return dayNum >= 16 && dayNum <= 31;
+}
+
+function calcSavingsBalance(staff: StaffProfile): number {
+  const logs = Array.isArray(staff.savingsLogs) ? staff.savingsLogs : [];
+  return logs.reduce((acc, log) => {
+    const amt = Math.max(0, Number(log.amount) || 0);
+    return log.type === "deposit" ? acc + amt : acc - amt;
+  }, 0);
 }
 
 function resolveDayForCardHalf(
@@ -231,6 +246,8 @@ function createInitialStaff(): StaffProfile[] {
       name: num === 1 ? "小谷彰宏" : num === 2 ? "安藤玲美" : `スタッフ ${code}`,
       taxRate: 10.21,
       otherDeduction: 0,
+      transportPerTrip: 0,
+      savingsLogs: [],
     };
   });
 }
@@ -384,7 +401,9 @@ function loadInitialState(): PersistedState {
   };
 
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw =
+      localStorage.getItem(STORAGE_KEY) ||
+      localStorage.getItem("salary_manager_daily_v7");
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     const staffList =
@@ -431,15 +450,19 @@ export function App() {
     initial.ocrDefaultStaffId
   );
 
+  // 貯金入力フォーム用ステート
+  const [depositInput, setDepositInput] = useState<string>("");
+  const [withdrawInput, setWithdrawInput] = useState<string>("");
+  const [savingsMemo, setSavingsMemo] = useState<string>("");
+
   const [imageFiles, setImageFiles] = useState<File[]>([]);
   const [ocrStatus, setOcrStatus] = useState<string>("");
   const [isLoadingOcr, setIsLoadingOcr] = useState<boolean>(false);
   const [staffFilter, setStaffFilter] = useState<string>("");
   const [dateFilter, setDateFilter] = useState<string>("");
 
-  // 保存容量チェック付き自動保存（4MBを超えそうになったら一番古い日付から自動削除）
   useEffect(() => {
-    const MAX_STORAGE_BYTES = 4 * 1024 * 1024; // 安全上限：4MB
+    const MAX_STORAGE_BYTES = 4 * 1024 * 1024;
 
     const saveWithAutoPrune = () => {
       let safeShifts = [...shifts];
@@ -468,7 +491,7 @@ export function App() {
             }
             return;
           } catch {
-            // ブラウザ制限に達した場合はさらに古いデータを削除して再試行
+            // さらに削除して再試行
           }
         }
 
@@ -515,6 +538,8 @@ export function App() {
       name: "小谷彰宏",
       taxRate: 10.21,
       otherDeduction: 0,
+      transportPerTrip: 0,
+      savingsLogs: [],
     };
 
   const getStaffWages = (staff: StaffProfile) => ({
@@ -526,14 +551,16 @@ export function App() {
       typeof staff.customLateWage === "number" && staff.customLateWage > 0
         ? staff.customLateWage
         : DEFAULT_LATE_WAGE,
+    transportPerTrip: Math.max(0, Number(staff.transportPerTrip) || 0),
   });
 
   const calculatedShifts = useMemo(() => {
     return shifts.map((sh) => {
       const staff = staffMap.get(sh.staffId) || selectedStaff;
-      const { baseWage, lateWage } = getStaffWages(staff);
+      const { baseWage, lateWage, transportPerTrip } = getStaffWages(staff);
       const calc = calcShiftMinutesAndWage(sh, baseWage, lateWage);
-      return { ...sh, staff, calc };
+      const transportFee = calc.valid ? transportPerTrip : 0;
+      return { ...sh, staff, calc, transportFee };
     });
   }, [shifts, staffMap, selectedStaff]);
 
@@ -542,6 +569,7 @@ export function App() {
       const baseMin = rows.reduce((acc, r) => acc + r.calc.baseMin, 0);
       const lateMin = rows.reduce((acc, r) => acc + r.calc.lateMin, 0);
       const grossWage = rows.reduce((acc, r) => acc + r.calc.wage, 0);
+      const transportTotal = rows.reduce((acc, r) => acc + r.transportFee, 0);
       const reviewCount = rows.filter((r) => r.calc.needsReview).length;
       return {
         shiftCount: rows.length,
@@ -549,6 +577,7 @@ export function App() {
         lateMin,
         totalMin: baseMin + lateMin,
         grossWage,
+        transportTotal,
         reviewCount,
       };
     };
@@ -586,10 +615,15 @@ export function App() {
       const baseMin = targetRows.reduce((acc, r) => acc + r.calc.baseMin, 0);
       const lateMin = targetRows.reduce((acc, r) => acc + r.calc.lateMin, 0);
       const grossWage = targetRows.reduce((acc, r) => acc + r.calc.wage, 0);
+      const transportTotal = targetRows.reduce((acc, r) => acc + r.transportFee, 0);
       const reviewCount = targetRows.filter((r) => r.calc.needsReview).length;
       const taxAmount = Math.floor(grossWage * (Math.max(0, staff.taxRate) / 100));
       const deductionAmount = Math.max(0, staff.otherDeduction);
-      const netWage = Math.max(0, grossWage - taxAmount - deductionAmount);
+      const netWage = Math.max(
+        0,
+        grossWage + transportTotal - taxAmount - deductionAmount
+      );
+      const savingsBalance = calcSavingsBalance(staff);
 
       return {
         staff,
@@ -599,9 +633,11 @@ export function App() {
         lateMin,
         totalMin: baseMin + lateMin,
         grossWage,
+        transportTotal,
         taxAmount,
         deductionAmount,
         netWage,
+        savingsBalance,
       };
     });
   }, [staffList, calculatedShifts, dateFilter, periodFilter, targetMonthPrefix]);
@@ -622,6 +658,7 @@ export function App() {
         acc.baseMin += item.baseMin;
         acc.lateMin += item.lateMin;
         acc.grossWage += item.grossWage;
+        acc.transportTotal += item.transportTotal;
         acc.taxAmount += item.taxAmount;
         acc.deductionAmount += item.deductionAmount;
         acc.netWage += item.netWage;
@@ -632,6 +669,7 @@ export function App() {
         baseMin: 0,
         lateMin: 0,
         grossWage: 0,
+        transportTotal: 0,
         taxAmount: 0,
         deductionAmount: 0,
         netWage: 0,
@@ -644,6 +682,43 @@ export function App() {
     setStaffList((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   };
 
+  const addSavingsLog = (type: "deposit" | "withdraw") => {
+    const raw = type === "deposit" ? depositInput : withdrawInput;
+    const amount = Math.floor(Number(raw) || 0);
+    if (amount <= 0) return;
+
+    const newLog: SavingsLog = {
+      id: `sav-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      date: todayString(),
+      type,
+      amount,
+      memo: savingsMemo.trim() || (type === "deposit" ? "貯金" : "引出"),
+    };
+
+    const existingLogs = Array.isArray(selectedStaff.savingsLogs)
+      ? selectedStaff.savingsLogs
+      : [];
+    updateStaff(selectedStaff.id, {
+      savingsLogs: [newLog, ...existingLogs],
+    });
+
+    if (type === "deposit") {
+      setDepositInput("");
+    } else {
+      setWithdrawInput("");
+    }
+    setSavingsMemo("");
+  };
+
+  const removeSavingsLog = (logId: string) => {
+    const existingLogs = Array.isArray(selectedStaff.savingsLogs)
+      ? selectedStaff.savingsLogs
+      : [];
+    updateStaff(selectedStaff.id, {
+      savingsLogs: existingLogs.filter((l) => l.id !== logId),
+    });
+  };
+
   const addStaffMember = () => {
     const nextNum = staffList.length + 1;
     const code = String(nextNum).padStart(3, "0");
@@ -654,6 +729,8 @@ export function App() {
       name: `スタッフ ${code}`,
       taxRate: 10.21,
       otherDeduction: 0,
+      transportPerTrip: 0,
+      savingsLogs: [],
     };
     setStaffList((prev) => [...prev, newStaff]);
     setSelectedStaffId(newId);
@@ -845,6 +922,8 @@ export function App() {
               name: candidateRaw,
               taxRate: 10.21,
               otherDeduction: 0,
+              transportPerTrip: 0,
+              savingsLogs: [],
             };
             workingStaff = [...workingStaff, newStaff];
             return newStaff.id;
@@ -959,14 +1038,16 @@ export function App() {
       "締め区分",
       "スタッフ番号",
       "氏名",
-      "対象件数",
+      "出勤回数",
       "要確認件数",
       "通常分",
       "20:30以降分",
-      "総支給額",
+      "給与小計",
+      "交通費合計",
       "税金控除",
       "その他控除",
       "手取り目安",
+      "貯金残高",
     ];
     const lines = staffSummaries.map((s) =>
       [
@@ -978,9 +1059,11 @@ export function App() {
         s.baseMin,
         s.lateMin,
         s.grossWage,
+        s.transportTotal,
         s.taxAmount,
         s.deductionAmount,
         s.netWage,
+        s.savingsBalance,
       ].join(",")
     );
     const bom = "\uFEFF";
@@ -1069,14 +1152,25 @@ export function App() {
       const baseMin = rows.reduce((acc, r) => acc + r.calc.baseMin, 0);
       const lateMin = rows.reduce((acc, r) => acc + r.calc.lateMin, 0);
       const grossWage = rows.reduce((acc, r) => acc + r.calc.wage, 0);
+      const transportTotal = rows.reduce((acc, r) => acc + r.transportFee, 0);
       const taxAmount = Math.floor(
         grossWage * (Math.max(0, selectedStaff.taxRate) / 100)
       );
       const netWage = Math.max(
         0,
-        grossWage - taxAmount - Math.max(0, selectedStaff.otherDeduction)
+        grossWage +
+          transportTotal -
+          taxAmount -
+          Math.max(0, selectedStaff.otherDeduction)
       );
-      return { count: rows.length, baseMin, lateMin, grossWage, netWage };
+      return {
+        count: rows.length,
+        baseMin,
+        lateMin,
+        grossWage,
+        transportTotal,
+        netWage,
+      };
     };
     return {
       firstHalf: calcStaffBucket(first),
@@ -1095,12 +1189,18 @@ export function App() {
         lateMin: 0,
         totalMin: 0,
         grossWage: 0,
+        transportTotal: 0,
         taxAmount: 0,
         deductionAmount: 0,
         netWage: 0,
+        savingsBalance: calcSavingsBalance(selectedStaff),
       }
     );
   }, [staffSummaries, selectedStaff]);
+
+  const selectedSavingsLogs = Array.isArray(selectedStaff.savingsLogs)
+    ? selectedStaff.savingsLogs
+    : [];
 
   const periodBadgeLabel =
     periodFilter === "first-half"
@@ -1253,7 +1353,8 @@ export function App() {
             </div>
             <div className="text-xs text-slate-500 mt-1">
               通常 {monthSplitTotals.firstHalf.baseMin}分 ／ 20:30以降{" "}
-              {monthSplitTotals.firstHalf.lateMin}分
+              {monthSplitTotals.firstHalf.lateMin}分 ／ 交通費 ¥
+              {monthSplitTotals.firstHalf.transportTotal.toLocaleString()}
             </div>
           </div>
 
@@ -1278,7 +1379,8 @@ export function App() {
             </div>
             <div className="text-xs text-slate-500 mt-1">
               通常 {monthSplitTotals.secondHalf.baseMin}分 ／ 20:30以降{" "}
-              {monthSplitTotals.secondHalf.lateMin}分
+              {monthSplitTotals.secondHalf.lateMin}分 ／ 交通費 ¥
+              {monthSplitTotals.secondHalf.transportTotal.toLocaleString()}
             </div>
           </div>
 
@@ -1303,7 +1405,8 @@ export function App() {
             </div>
             <div className="text-xs text-slate-500 mt-1">
               通常 {monthSplitTotals.fullMonth.baseMin}分 ／ 20:30以降{" "}
-              {monthSplitTotals.fullMonth.lateMin}分
+              {monthSplitTotals.fullMonth.lateMin}分 ／ 交通費 ¥
+              {monthSplitTotals.fullMonth.transportTotal.toLocaleString()}
             </div>
           </div>
         </section>
@@ -1775,11 +1878,13 @@ export function App() {
                     <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
                       <th className="py-3 px-3 rounded-tl-lg">番号</th>
                       <th className="py-3 px-3">氏名</th>
-                      <th className="py-3 px-3 text-right">件数</th>
+                      <th className="py-3 px-3 text-right">出勤回数</th>
                       <th className="py-3 px-3">通常 / 20:30以降</th>
-                      <th className="py-3 px-3 text-right">総支給額</th>
+                      <th className="py-3 px-3 text-right">給与小計</th>
+                      <th className="py-3 px-3 text-right">交通費</th>
                       <th className="py-3 px-3 text-right">税金・控除</th>
                       <th className="py-3 px-3 text-right">手取り目安</th>
+                      <th className="py-3 px-3 text-right">貯金残高</th>
                       <th className="py-3 px-3 rounded-tr-lg text-right">個別</th>
                     </tr>
                   </thead>
@@ -1805,7 +1910,7 @@ export function App() {
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-right text-slate-600">
-                          {item.shiftCount}件
+                          {item.shiftCount}回
                         </td>
                         <td className="py-2.5 px-3 text-xs text-slate-700">
                           {item.baseMin}分 /{" "}
@@ -1816,11 +1921,17 @@ export function App() {
                         <td className="py-2.5 px-3 text-right font-semibold text-slate-900">
                           ¥{item.grossWage.toLocaleString()}
                         </td>
+                        <td className="py-2.5 px-3 text-right text-xs text-slate-700">
+                          ¥{item.transportTotal.toLocaleString()}
+                        </td>
                         <td className="py-2.5 px-3 text-right text-xs text-slate-500">
                           -¥{(item.taxAmount + item.deductionAmount).toLocaleString()}
                         </td>
                         <td className="py-2.5 px-3 text-right font-extrabold text-emerald-700">
                           ¥{item.netWage.toLocaleString()}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-xs font-bold text-amber-700">
+                          ¥{item.savingsBalance.toLocaleString()}
                         </td>
                         <td className="py-2.5 px-3 text-right">
                           <button
@@ -1856,7 +1967,7 @@ export function App() {
                 </button>
               </div>
 
-              <div className="max-h-[540px] overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-xl">
+              <div className="max-h-[600px] overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-xl">
                 {staffSummaries.map((item) => {
                   const active = item.staff.id === selectedStaff.id;
                   return (
@@ -1878,8 +1989,15 @@ export function App() {
                         </span>
                         {item.staff.name}
                       </span>
-                      <span className="text-xs font-semibold text-emerald-700 ml-2 shrink-0">
-                        ¥{item.netWage.toLocaleString()}
+                      <span className="text-right ml-2 shrink-0">
+                        <span className="block text-xs font-semibold text-emerald-700">
+                          ¥{item.netWage.toLocaleString()}
+                        </span>
+                        {item.savingsBalance !== 0 && (
+                          <span className="block text-[10px] font-semibold text-amber-700">
+                            貯金 ¥{item.savingsBalance.toLocaleString()}
+                          </span>
+                        )}
                       </span>
                     </button>
                   );
@@ -1888,7 +2006,7 @@ export function App() {
             </aside>
 
             <div className="lg:col-span-8 space-y-6">
-              <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <section className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <div className="bg-white rounded-xl border border-slate-200 p-4">
                   <div className="text-xs font-bold text-sky-700">
                     前半（1〜15日）
@@ -1897,8 +2015,8 @@ export function App() {
                     ¥{selectedStaffSplit.firstHalf.grossWage.toLocaleString()}
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    {selectedStaffSplit.firstHalf.count}件・手取り目安 ¥
-                    {selectedStaffSplit.firstHalf.netWage.toLocaleString()}
+                    {selectedStaffSplit.firstHalf.count}回・交通費 ¥
+                    {selectedStaffSplit.firstHalf.transportTotal.toLocaleString()}
                   </div>
                 </div>
                 <div className="bg-white rounded-xl border border-slate-200 p-4">
@@ -1909,20 +2027,30 @@ export function App() {
                     ¥{selectedStaffSplit.secondHalf.grossWage.toLocaleString()}
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    {selectedStaffSplit.secondHalf.count}件・手取り目安 ¥
-                    {selectedStaffSplit.secondHalf.netWage.toLocaleString()}
+                    {selectedStaffSplit.secondHalf.count}回・交通費 ¥
+                    {selectedStaffSplit.secondHalf.transportTotal.toLocaleString()}
                   </div>
                 </div>
                 <div className="bg-white rounded-xl border border-slate-200 p-4">
                   <div className="text-xs font-bold text-slate-600">
-                    月間合計（{targetMonthLabel}）
+                    月間手取り目安
                   </div>
                   <div className="text-xl font-extrabold text-emerald-700 mt-1">
-                    ¥{selectedStaffSplit.fullMonth.grossWage.toLocaleString()}
+                    ¥{selectedStaffSplit.fullMonth.netWage.toLocaleString()}
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    {selectedStaffSplit.fullMonth.count}件・手取り目安 ¥
-                    {selectedStaffSplit.fullMonth.netWage.toLocaleString()}
+                    {selectedStaffSplit.fullMonth.count}回・交通費込
+                  </div>
+                </div>
+                <div className="bg-amber-50/70 rounded-xl border border-amber-200 p-4">
+                  <div className="text-xs font-bold text-amber-800">
+                    累計貯金残高
+                  </div>
+                  <div className="text-xl font-extrabold text-amber-900 mt-1">
+                    ¥{selectedStaffSummary.savingsBalance.toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-amber-700 mt-0.5">
+                    履歴 {selectedSavingsLogs.length}件
                   </div>
                 </div>
               </section>
@@ -1934,11 +2062,12 @@ export function App() {
                       {selectedStaff.name}（{selectedStaff.code}）の設定
                     </h1>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      スタッフごとの氏名・税率・控除額・個別時給を設定できます。
+                      氏名・税率・控除額・個別時給・往復交通費を設定できます。
                     </p>
                   </div>
                   <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    表示期間 手取り：¥{selectedStaffSummary.netWage.toLocaleString()}
+                    表示期間 手取り（交通費込）：¥
+                    {selectedStaffSummary.netWage.toLocaleString()}
                   </span>
                 </div>
 
@@ -2031,14 +2160,156 @@ export function App() {
                       className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
+
+                  <label className="block text-xs font-semibold text-slate-600 md:col-span-3">
+                    交通費（往復1回分・円）※出勤回数に自動で掛け算されます
+                    <input
+                      type="number"
+                      min={0}
+                      placeholder="例: 800"
+                      value={selectedStaff.transportPerTrip ?? ""}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        updateStaff(selectedStaff.id, {
+                          transportPerTrip: val === "" ? 0 : Math.max(0, Number(val)),
+                        });
+                      }}
+                      className="mt-1.5 block w-full sm:w-64 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    />
+                  </label>
                 </div>
               </section>
 
+              <section className="bg-white rounded-2xl border border-amber-200/90 shadow-xs p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      貯金管理（現在の残高：
+                      <span className="text-amber-700">
+                        ¥{selectedStaffSummary.savingsBalance.toLocaleString()}
+                      </span>
+                      ）
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      貯めた額・おろした額を入力して記録できます。残高は自動で貯まっていきます。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end bg-amber-50/50 border border-amber-100 rounded-xl p-4">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    貯金する額（円）
+                    <div className="flex gap-1.5 mt-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        placeholder="例: 10000"
+                        value={depositInput}
+                        onChange={(e) => setDepositInput(e.target.value)}
+                        className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => addSavingsLog("deposit")}
+                        className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0"
+                      >
+                        貯める
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    おろした額（円）
+                    <div className="flex gap-1.5 mt-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        placeholder="例: 5000"
+                        value={withdrawInput}
+                        onChange={(e) => setWithdrawInput(e.target.value)}
+                        className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => addSavingsLog("withdraw")}
+                        className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0"
+                      >
+                        おろす
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    メモ（任意）
+                    <input
+                      type="text"
+                      placeholder="例: 12月分"
+                      value={savingsMemo}
+                      onChange={(e) => setSavingsMemo(e.target.value)}
+                      className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
+                    />
+                  </label>
+                </div>
+
+                {selectedSavingsLogs.length > 0 && (
+                  <div className="max-h-48 overflow-y-auto border border-slate-100 rounded-xl divide-y divide-slate-100 text-xs">
+                    {selectedSavingsLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        className="flex items-center justify-between px-3.5 py-2"
+                      >
+                        <div className="flex items-center gap-3">
+                          <span className="text-slate-400 font-mono">
+                            {log.date}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded font-bold ${
+                              log.type === "deposit"
+                                ? "bg-emerald-50 text-emerald-700"
+                                : "bg-amber-50 text-amber-800"
+                            }`}
+                          >
+                            {log.type === "deposit" ? "+ 貯金" : "- 引出"}
+                          </span>
+                          <span className="text-slate-600">{log.memo}</span>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span
+                            className={`font-bold ${
+                              log.type === "deposit"
+                                ? "text-emerald-700"
+                                : "text-amber-700"
+                            }`}
+                          >
+                            {log.type === "deposit" ? "+" : "-"}¥
+                            {log.amount.toLocaleString()}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => removeSavingsLog(log.id)}
+                            className="text-slate-400 hover:text-red-600"
+                          >
+                            削除
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
               <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-bold text-slate-900">
-                    {selectedStaff.name} の勤務実績（{selectedStaffShifts.length}件）
-                  </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">
+                      {selectedStaff.name} の勤務実績（{selectedStaffShifts.length}回）
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      交通費合計：¥{selectedStaffSummary.transportTotal.toLocaleString()}
+                      （往復 ¥{(selectedStaff.transportPerTrip || 0).toLocaleString()} ×{" "}
+                      {selectedStaffSummary.shiftCount}回）
+                    </p>
+                  </div>
                   <button
                     type="button"
                     onClick={() => addShiftRow(selectedStaff.id, ocrDate)}
@@ -2061,6 +2332,7 @@ export function App() {
                         <th className="py-2.5 px-2">4:退勤</th>
                         <th className="py-2.5 px-2">休憩(分)</th>
                         <th className="py-2.5 px-2">計算 / 5列目</th>
+                        <th className="py-2.5 px-2 text-right">交通費</th>
                         <th className="py-2.5 px-2 text-right">日給</th>
                         <th className="py-2.5 px-2 rounded-tr-lg text-right">操作</th>
                       </tr>
@@ -2068,7 +2340,7 @@ export function App() {
                     <tbody className="divide-y divide-slate-100">
                       {selectedStaffShifts.length === 0 ? (
                         <tr>
-                          <td colSpan={11} className="py-6 text-center text-slate-400 text-xs">
+                          <td colSpan={12} className="py-6 text-center text-slate-400 text-xs">
                             表示期間の勤務データはまだありません。
                           </td>
                         </tr>
@@ -2211,6 +2483,9 @@ export function App() {
                                 className="border border-slate-300 rounded px-1.5 py-0.5 w-14 text-xs bg-white"
                               />
                             </td>
+                            <td className="py-2 px-2 text-right text-xs text-slate-700 whitespace-nowrap">
+                              ¥{r.transportFee.toLocaleString()}
+                            </td>
                             <td className="py-2 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
                               ¥{r.calc.wage.toLocaleString()}
                             </td>
@@ -2235,7 +2510,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め集計・容量自動整理対応。</span>
+          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め・交通費・貯金管理対応。</span>
           <button
             type="button"
             onClick={resetAllData}
