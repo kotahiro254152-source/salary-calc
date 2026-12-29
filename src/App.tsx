@@ -4,7 +4,7 @@ type ShiftEntry = {
   id: string;
   staffId: string;
   date: string;
-  cardDay?: string; // 印字左側の横向き日にち（例: "18"）
+  cardDay?: string;
   start: string;
   end: string;
   breakStart?: string;
@@ -34,7 +34,7 @@ type PersistedState = {
   ocrDefaultStaffId: string;
 };
 
-const STORAGE_KEY = "salary_manager_daily_v3";
+const STORAGE_KEY = "salary_manager_daily_v4";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
@@ -48,7 +48,7 @@ function todayString(): string {
 }
 
 function getDayNumber(dateStr: string, cardDay?: string): number | null {
-  const cardDigits = /(\d{1,2})/.exec((cardDay ?? "").trim());
+  const cardDigits = /^(\d{1,2})$/.exec((cardDay ?? "").trim());
   if (cardDigits) {
     const n = Number(cardDigits[1]);
     if (n >= 1 && n <= 31) return n;
@@ -75,13 +75,10 @@ function matchesPeriod(
   return dayNum >= 16 && dayNum <= 31;
 }
 
-function buildDateFromBaseAndDay(
-  baseDateStr: string,
-  rawDay: unknown
-): {
+function parseValidCardDay(rawDay: unknown, baseDateStr: string): {
   date: string;
   cardDay: string;
-  dayMissing: boolean;
+  dayConfirmed: boolean;
 } {
   const fallbackDate = baseDateStr || todayString();
   const [yPart, mPart] = fallbackDate.split("-");
@@ -90,20 +87,23 @@ function buildDateFromBaseAndDay(
 
   if (typeof rawDay === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rawDay.trim())) {
     const clean = rawDay.trim();
-    const dOnly = String(Number(clean.split("-")[2] || ""));
-    return { date: clean, cardDay: dOnly, dayMissing: false };
+    const dNum = Number(clean.split("-")[2] || "");
+    if (dNum >= 1 && dNum <= 31) {
+      return { date: clean, cardDay: String(dNum), dayConfirmed: true };
+    }
   }
 
   const strVal = rawDay == null ? "" : String(rawDay).trim();
-  const digitsMatch = /(\d{1,2})/.exec(strVal);
-  if (digitsMatch) {
-    const dayNum = Number(digitsMatch[1]);
+  const match = /^(\d{1,2})$/.exec(strVal);
+  if (match) {
+    const dayNum = Number(match[1]);
+    // 1〜31の数字でも、OCRの行番号/連番誤読（1〜10など）と区別しやすいよう保持しつつ要確認対象にする
     if (dayNum >= 1 && dayNum <= 31) {
       const dd = String(dayNum).padStart(2, "0");
       return {
         date: `${year}-${month}-${dd}`,
         cardDay: String(dayNum),
-        dayMissing: false,
+        dayConfirmed: dayNum >= 16,
       };
     }
   }
@@ -111,7 +111,7 @@ function buildDateFromBaseAndDay(
   return {
     date: fallbackDate,
     cardDay: "",
-    dayMissing: true,
+    dayConfirmed: false,
   };
 }
 
@@ -122,7 +122,7 @@ function createInitialStaff(): StaffProfile[] {
     return {
       id: `staff-${code}`,
       code,
-      name: num === 1 ? "小谷彰宏" : `スタッフ ${code}`,
+      name: num === 1 ? "小谷彰宏" : num === 2 ? "安藤玲美" : `スタッフ ${code}`,
       taxRate: 10.21,
       otherDeduction: 0,
     };
@@ -224,10 +224,13 @@ function calcShiftMinutesAndWage(
 
   const printedRaw = (entry.printedWorkTime ?? "").trim();
   const parsedPrinted = parseTimeToMinutes(printedRaw);
+  const dayNum = getDayNumber(entry.date, entry.cardDay);
 
   const reasons: string[] = [];
   if (!entry.cardDay || !entry.cardDay.trim()) {
     reasons.push("左の日にち未確認");
+  } else if (dayNum !== null && dayNum < 16) {
+    reasons.push(`日にち(${dayNum}日)要確認`);
   }
   if (!printedRaw) {
     reasons.push("5列目印字なし");
@@ -553,7 +556,7 @@ export function App() {
   const handleOcrRead = async () => {
     if (!imageFile) return;
     setIsLoadingOcr(true);
-    setOcrStatus("タイムカード画像と横向き日にちを読み取り中...");
+    setOcrStatus("タイムカード画像を読み取り中...");
 
     const normalizeName = (raw: string) =>
       raw
@@ -643,7 +646,7 @@ export function App() {
           return newStaff.id;
         };
 
-        const incomingRows: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
+        const incomingRows = rawShifts.map((item: any, idx: number) => {
           const rowStaffName =
             typeof item.staffName === "string"
               ? item.staffName
@@ -664,7 +667,7 @@ export function App() {
             data.dayOfMonth ??
             "";
 
-          const dateInfo = buildDateFromBaseAndDay(ocrDate, rawDayCandidate);
+          const parsedDay = parseValidCardDay(rawDayCandidate, ocrDate);
 
           const breakStart =
             typeof item.breakStart === "string"
@@ -689,10 +692,11 @@ export function App() {
           return {
             id: `ocr-${Date.now()}-${idx}`,
             staffId: resolvedStaffId,
-            date: dateInfo.date,
-            cardDay: dateInfo.cardDay,
-            start: String(item.start || ""),
-            end: String(item.end || ""),
+            date: parsedDay.date,
+            cardDay: parsedDay.cardDay,
+            dayConfirmed: parsedDay.dayConfirmed,
+            start: String(item.start || "").trim(),
+            end: String(item.end || "").trim(),
             breakStart,
             breakEnd,
             breakMinutes: computedBreak,
@@ -710,19 +714,40 @@ export function App() {
         const nextShifts = [...shifts];
 
         for (const inc of incomingRows) {
-          const matchIdx = nextShifts.findIndex(
+          // 1. 同一スタッフ・同日・同一出勤/退勤があれば既存行を更新（新規ダブり行は作らない）
+          let matchIdx = nextShifts.findIndex(
             (ex) =>
               ex.staffId === inc.staffId &&
               ex.date === inc.date &&
-              ex.start.trim() === inc.start.trim() &&
-              ex.end.trim() === inc.end.trim()
+              ex.start.trim() === inc.start &&
+              ex.end.trim() === inc.end
           );
+
+          // 2. 同一スタッフで同じ出勤/退勤の行がすでにある場合も、別のダブり日を増やさず既存行に反映
+          if (matchIdx === -1 && inc.start && inc.end) {
+            matchIdx = nextShifts.findIndex(
+              (ex) =>
+                ex.staffId === inc.staffId &&
+                ex.start.trim() === inc.start &&
+                ex.end.trim() === inc.end
+            );
+          }
 
           if (matchIdx !== -1) {
             const existing = nextShifts[matchIdx];
+            const nextDate =
+              inc.dayConfirmed && inc.cardDay ? inc.date : existing.date;
+            const nextCardDay =
+              inc.dayConfirmed && inc.cardDay
+                ? inc.cardDay
+                : existing.cardDay || inc.cardDay;
+
             nextShifts[matchIdx] = {
               ...existing,
-              cardDay: inc.cardDay || existing.cardDay,
+              date: nextDate,
+              cardDay: nextCardDay,
+              start: inc.start || existing.start,
+              end: inc.end || existing.end,
               breakStart: inc.breakStart || existing.breakStart,
               breakEnd: inc.breakEnd || existing.breakEnd,
               breakMinutes:
@@ -731,7 +756,18 @@ export function App() {
             };
             updatedCount += 1;
           } else {
-            nextShifts.unshift(inc);
+            nextShifts.unshift({
+              id: inc.id,
+              staffId: inc.staffId,
+              date: inc.date,
+              cardDay: inc.cardDay,
+              start: inc.start,
+              end: inc.end,
+              breakStart: inc.breakStart,
+              breakEnd: inc.breakEnd,
+              breakMinutes: inc.breakMinutes,
+              printedWorkTime: inc.printedWorkTime,
+            });
             addedCount += 1;
           }
         }
@@ -742,12 +778,12 @@ export function App() {
         const assignedNames = Array.from(
           new Set(
             incomingRows
-              .map((c) => workingStaff.find((s) => s.id === c.staffId)?.name)
+              .map((c: any) => workingStaff.find((s) => s.id === c.staffId)?.name)
               .filter(Boolean)
           )
         );
         setOcrStatus(
-          `読取 ${incomingRows.length}件（新規追加 ${addedCount}件 / 重複更新 ${updatedCount}件・割当: ${
+          `読取 ${incomingRows.length}件（新規追加 ${addedCount}件 / 既存行へ反映 ${updatedCount}件・割当: ${
             assignedNames.join("、") || "未指定"
           }）。`
         );
@@ -1009,7 +1045,6 @@ export function App() {
           </div>
         </div>
 
-        {/* 15日締め・2回分けサマリー */}
         <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div
             onClick={() => setPeriodFilter("first-half")}
@@ -1096,7 +1131,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    時間の左にある横向き日にちを抽出し、1〜15日／16日〜月末に自動で振り分けます。
+                    既存行と一致する打刻はダブった日を新規作成せず今の行へ反映し、要確認は薄赤で表示します。
                   </p>
                 </div>
                 <button
@@ -1168,7 +1203,7 @@ export function App() {
                     {periodBadgeLabel} の読み取り・照合データ（{dailyOcrShifts.length}件）
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    上の「前半（1〜15日）」「後半（16日〜月末）」ボタンで表示と合計を切り替えられます。
+                    日にちや5列目・手書き打刻を確認したい行は薄い赤色で表示されます。
                   </p>
                 </div>
                 <button
@@ -1885,7 +1920,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：15日締め（前半1〜15日 / 後半16日〜月末）集計・自動保存対応。</span>
+          <span>毎日処理用：既存行へ反映し、横向き日にち・5列目・手書きも確認できるようにします。</span>
           <button
             type="button"
             onClick={resetAllData}
