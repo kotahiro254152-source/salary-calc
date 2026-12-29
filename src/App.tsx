@@ -27,6 +27,7 @@ type StaffProfile = {
 
 type PageKey = "ocr" | "all-staff" | "staff-settings";
 type PeriodKey = "all" | "first-half" | "second-half";
+type SortKey = "date-asc" | "date-desc" | "staff-asc" | "review-first";
 
 type PersistedState = {
   staffList: StaffProfile[];
@@ -40,6 +41,50 @@ const STORAGE_KEY = "salary_manager_daily_v7";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
+
+/**
+ * 全角数字・全角コロンを半角にし、"1018" や "１０：１８" や "930" を "10:18" / "09:30" に整形する
+ */
+function normalizeTimeInput(raw: string): string {
+  if (!raw) return "";
+  // 全角英数・コロンを半角へ変換
+  const half = raw
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/[：；]/g, ":")
+    .replace(/\s+/g, "")
+    .trim();
+
+  if (!half) return "";
+
+  // すでに HH:MM または H:MM 形式の場合
+  const colonMatch = /^(\d{1,2}):(\d{1,2})$/.exec(half);
+  if (colonMatch) {
+    const h = Number(colonMatch[1]);
+    const m = Number(colonMatch[2]);
+    if (h >= 0 && h <= 29 && m >= 0 && m <= 59) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    }
+    return half;
+  }
+
+  // 数字だけの場合（例: 1018 -> 10:18, 930 -> 09:30）
+  const digitsOnly = half.replace(/\D/g, "");
+  if (digitsOnly.length === 4) {
+    const h = Number(digitsOnly.slice(0, 2));
+    const m = Number(digitsOnly.slice(2, 4));
+    if (h >= 0 && h <= 29 && m >= 0 && m <= 59) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    }
+  } else if (digitsOnly.length === 3) {
+    const h = Number(digitsOnly.slice(0, 1));
+    const m = Number(digitsOnly.slice(1, 3));
+    if (h >= 0 && h <= 29 && m >= 0 && m <= 59) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    }
+  }
+
+  return half;
+}
 
 function todayString(): string {
   const now = new Date();
@@ -214,7 +259,8 @@ function createInitialShifts(firstStaffId: string): ShiftEntry[] {
 
 function parseTimeToMinutes(hhmm?: string): number | null {
   if (!hhmm) return null;
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  const normalized = normalizeTimeInput(hhmm);
+  const m = /^(\d{1,2}):(\d{2})$/.exec(normalized);
   if (!m) return null;
   const h = Number(m[1]);
   const min = Number(m[2]);
@@ -378,6 +424,7 @@ export function App() {
 
   const [activePage, setActivePage] = useState<PageKey>("ocr");
   const [periodFilter, setPeriodFilter] = useState<PeriodKey>("all");
+  const [ocrSortKey, setOcrSortKey] = useState<SortKey>("date-asc");
   const [cardHalfHint, setCardHalfHint] = useState<"second" | "first">("second");
   const [staffList, setStaffList] = useState<StaffProfile[]>(initial.staffList);
   const [shifts, setShifts] = useState<ShiftEntry[]>(initial.shifts);
@@ -634,6 +681,23 @@ export function App() {
     });
   };
 
+  const handleTimeFieldBlur = (
+    id: string,
+    field: "start" | "end" | "breakStart" | "breakEnd" | "printedWorkTime",
+    currentValue: string
+  ) => {
+    const formatted = normalizeTimeInput(currentValue);
+    if (formatted !== currentValue) {
+      updateShiftRow(id, { [field]: formatted });
+    }
+  };
+
+  const handleTimeKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.currentTarget.blur();
+    }
+  };
+
   const removeShiftRow = (id: string) => {
     setShifts((prev) => prev.filter((r) => r.id !== id));
   };
@@ -772,8 +836,8 @@ export function App() {
                 isSecondHalf
               );
 
-              const startStr = String(item.start || "").trim();
-              const endStr = String(item.end || "").trim();
+              const startStr = normalizeTimeInput(String(item.start || ""));
+              const endStr = normalizeTimeInput(String(item.end || ""));
               const isHandwritten = Boolean(
                 item.handwritten ||
                   item.isHandwritten ||
@@ -781,10 +845,12 @@ export function App() {
                   (isSecondHalf && startStr === "16:45" && endStr === "22:36")
               );
 
-              const breakStart = String(
-                item.breakStart ?? item.break_start ?? ""
+              const breakStart = normalizeTimeInput(
+                String(item.breakStart ?? item.break_start ?? "")
               );
-              const breakEnd = String(item.breakEnd ?? item.break_end ?? "");
+              const breakEnd = normalizeTimeInput(
+                String(item.breakEnd ?? item.break_end ?? "")
+              );
               const bsMin = parseTimeToMinutes(breakStart);
               const beMin = parseTimeToMinutes(breakEnd);
               let computedBreak = Number(
@@ -805,8 +871,8 @@ export function App() {
                 breakStart,
                 breakEnd,
                 breakMinutes: computedBreak,
-                printedWorkTime: String(
-                  item.printedWorkTime ?? item.printed_work_time ?? ""
+                printedWorkTime: normalizeTimeInput(
+                  String(item.printedWorkTime ?? item.printed_work_time ?? "")
                 ),
                 verified: false,
                 handwrittenNote: isHandwritten,
@@ -916,17 +982,41 @@ export function App() {
   };
 
   const dailyOcrShifts = useMemo(() => {
-    return calculatedShifts.filter((r) => {
+    const filtered = calculatedShifts.filter((r) => {
       if (!r.date.startsWith(targetMonthPrefix)) return false;
       return matchesPeriod(r.date, r.cardDay, periodFilter, targetMonthPrefix);
     });
-  }, [calculatedShifts, targetMonthPrefix, periodFilter]);
+
+    return [...filtered].sort((a, b) => {
+      const codeA = a.staff.code || "";
+      const codeB = b.staff.code || "";
+      if (ocrSortKey === "date-desc") {
+        const d = b.date.localeCompare(a.date);
+        return d !== 0 ? d : codeA.localeCompare(codeB);
+      }
+      if (ocrSortKey === "staff-asc") {
+        const s = codeA.localeCompare(codeB);
+        return s !== 0 ? s : a.date.localeCompare(b.date);
+      }
+      if (ocrSortKey === "review-first") {
+        const rDiff = Number(b.calc.needsReview) - Number(a.calc.needsReview);
+        if (rDiff !== 0) return rDiff;
+        const d = a.date.localeCompare(b.date);
+        return d !== 0 ? d : codeA.localeCompare(codeB);
+      }
+      // date-asc（デフォルト）：日付順 → スタッフ番号順
+      const d = a.date.localeCompare(b.date);
+      return d !== 0 ? d : codeA.localeCompare(codeB);
+    });
+  }, [calculatedShifts, targetMonthPrefix, periodFilter, ocrSortKey]);
 
   const selectedStaffShifts = useMemo(() => {
-    return calculatedShifts.filter((r) => {
-      if (r.staffId !== selectedStaff.id) return false;
-      return matchesPeriod(r.date, r.cardDay, periodFilter, targetMonthPrefix);
-    });
+    return calculatedShifts
+      .filter((r) => {
+        if (r.staffId !== selectedStaff.id) return false;
+        return matchesPeriod(r.date, r.cardDay, periodFilter, targetMonthPrefix);
+      })
+      .sort((a, b) => a.date.localeCompare(b.date));
   }, [calculatedShifts, selectedStaff.id, periodFilter, targetMonthPrefix]);
 
   const selectedStaffSplit = useMemo(() => {
@@ -1180,7 +1270,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    カードに「後半」とある場合（または「後半」選択時）は16日〜として処理し、同日は自動統合、「修正済」を優先します。
+                    時間は「1018」「１０：１８」など全角・コロンなしで入力しても自動で半角の「10:18」に整います。
                   </p>
                 </div>
                 <button
@@ -1281,13 +1371,25 @@ export function App() {
                     「修正済」チェックを入れると曖昧な照合でも優先され、同じ日付に変更すると自動で統合されます。
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setActivePage("all-staff")}
-                  className="text-sm font-semibold text-emerald-700 hover:underline"
-                >
-                  全スタッフ集計へ →
-                </button>
+                <div className="flex flex-wrap items-center gap-3">
+                  <select
+                    value={ocrSortKey}
+                    onChange={(e) => setOcrSortKey(e.target.value as SortKey)}
+                    className="border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value="date-asc">並び替え：日付順 → スタッフ順</option>
+                    <option value="date-desc">並び替え：日付が新しい順</option>
+                    <option value="staff-asc">並び替え：スタッフ番号順 → 日付順</option>
+                    <option value="review-first">並び替え：要確認（赤）を上に</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setActivePage("all-staff")}
+                    className="text-sm font-semibold text-emerald-700 hover:underline"
+                  >
+                    全スタッフ集計へ →
+                  </button>
+                </div>
               </div>
 
               <div className="overflow-x-auto">
@@ -1419,6 +1521,10 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(r.id, "start", e.target.value)
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="08:32"
                                 className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
                               />
@@ -1432,6 +1538,14 @@ export function App() {
                                     breakStart: e.target.value,
                                   })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(
+                                    r.id,
+                                    "breakStart",
+                                    e.target.value
+                                  )
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="--:--"
                                 className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
                               />
@@ -1445,6 +1559,14 @@ export function App() {
                                     breakEnd: e.target.value,
                                   })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(
+                                    r.id,
+                                    "breakEnd",
+                                    e.target.value
+                                  )
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="--:--"
                                 className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
                               />
@@ -1456,6 +1578,10 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(r.id, "end", e.target.value)
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="22:33"
                                 className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
                               />
@@ -1487,6 +1613,14 @@ export function App() {
                                     printedWorkTime: e.target.value,
                                   })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(
+                                    r.id,
+                                    "printedWorkTime",
+                                    e.target.value
+                                  )
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="12:58"
                                 className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
                               />
@@ -1927,6 +2061,10 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(r.id, "start", e.target.value)
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
                             </td>
@@ -1939,6 +2077,14 @@ export function App() {
                                     breakStart: e.target.value,
                                   })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(
+                                    r.id,
+                                    "breakStart",
+                                    e.target.value
+                                  )
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="--:--"
                                 className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
@@ -1952,6 +2098,14 @@ export function App() {
                                     breakEnd: e.target.value,
                                   })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(
+                                    r.id,
+                                    "breakEnd",
+                                    e.target.value
+                                  )
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="--:--"
                                 className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
@@ -1963,6 +2117,10 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(r.id, "end", e.target.value)
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
                             </td>
@@ -1994,6 +2152,14 @@ export function App() {
                                     printedWorkTime: e.target.value,
                                   })
                                 }
+                                onBlur={(e) =>
+                                  handleTimeFieldBlur(
+                                    r.id,
+                                    "printedWorkTime",
+                                    e.target.value
+                                  )
+                                }
+                                onKeyDown={handleTimeKeyDown}
                                 placeholder="5列目"
                                 className="border border-slate-300 rounded px-1.5 py-0.5 w-14 text-xs bg-white"
                               />
