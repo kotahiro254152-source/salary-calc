@@ -11,8 +11,8 @@ type ShiftEntry = {
   breakEnd?: string;
   breakMinutes: number;
   printedWorkTime?: string;
-  verified?: boolean; // 修正・確認済チェック
-  handwrittenNote?: boolean; // 手書き打刻フラグ
+  verified?: boolean;
+  handwrittenNote?: boolean;
 };
 
 type StaffProfile = {
@@ -105,7 +105,6 @@ function parseValidCardDay(
     const dayNum = Number(match[1]);
     if (dayNum >= 1 && dayNum <= 31) {
       const dd = String(dayNum).padStart(2, "0");
-      // 「後半」カードなのに1〜15日と読まれた場合は行番号/誤読の可能性が高いため要確認扱いにする
       const confirmed = isSecondHalfCard ? dayNum >= 16 : dayNum <= 15;
       return {
         date: `${year}-${month}-${dd}`,
@@ -141,7 +140,6 @@ function mergeDuplicateSameDateRows(rows: ShiftEntry[]): ShiftEntry[] {
     const a = result[existingIdx];
     const b = row;
 
-    // チェックがついている方を優先する
     const primary = b.verified && !a.verified ? b : a;
     const secondary = primary === a ? b : a;
 
@@ -283,7 +281,6 @@ function calcShiftMinutesAndWage(
 
   const printedRaw = (entry.printedWorkTime ?? "").trim();
   const parsedPrinted = parseTimeToMinutes(printedRaw);
-  const dayNum = getDayNumber(entry.date, entry.cardDay);
 
   const reasons: string[] = [];
   if (entry.handwrittenNote) {
@@ -291,8 +288,6 @@ function calcShiftMinutesAndWage(
   }
   if (!entry.cardDay || !entry.cardDay.trim()) {
     reasons.push("日にち未確認");
-  } else if (dayNum !== null && dayNum < 16 && entry.date.endsWith("-03") === false) {
-    // 後半カード想定の行で1〜15日になっているものは確認対象
   }
   if (!printedRaw) {
     reasons.push("5列目印字なし");
@@ -305,7 +300,6 @@ function calcShiftMinutesAndWage(
     }
   }
 
-  // 「修正済」チェックがついている場合は要確認（赤背景）を解除し、曖昧時も優先する
   const needsReview = !entry.verified && reasons.length > 0;
   const reviewReason = entry.verified
     ? "修正済（優先）"
@@ -602,7 +596,6 @@ export function App() {
         const updated: ShiftEntry = {
           ...r,
           ...patch,
-          // 日付や時刻を手動変更したら、明示的に外していない限り「修正済」チェックをONにする
           verified:
             "verified" in patch
               ? Boolean(patch.verified)
@@ -626,7 +619,6 @@ export function App() {
         return updated;
       });
 
-      // 同じスタッフ・同じ日付になった行があればダブらせず統合（チェック済優先）
       if (targetBefore && ("date" in patch || "cardDay" in patch)) {
         return mergeDuplicateSameDateRows(patchedList);
       }
@@ -743,7 +735,6 @@ export function App() {
           return newStaff.id;
         };
 
-        // 後半カードで16日以降が並ぶ場合、並び順から17,18,19(手書き),20...を補完するヒントを作る
         let lastSeenDay: number | null = isSecondHalf ? 16 : 0;
 
         const incomingRows: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
@@ -785,13 +776,11 @@ export function App() {
             isHandwritten = true;
           }
 
-          const parsedNum = Number(finalCardDay);
           if (
             isSecondHalf &&
             (!finalCardDay || !parsedDay.dayConfirmed) &&
             lastSeenDay !== null
           ) {
-            // 後半カードで誤読（1〜15など）の場合、直前の日付より進んだ日（17,18,19など）を候補として提示
             const candidateDay = Math.max(17, lastSeenDay + 1);
             if (candidateDay <= 31) {
               const [yPart, mPart] = (ocrDate || todayString()).split("-");
@@ -852,7 +841,6 @@ export function App() {
           ...incomingRows,
         ]);
 
-        // 日付順に整列（同日は1行に統合済み）
         mergedShifts.sort((a, b) => a.date.localeCompare(b.date));
 
         const netAdded = Math.max(0, mergedShifts.length - beforeCount);
