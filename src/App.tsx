@@ -482,6 +482,9 @@ export function App() {
   const [depositInput, setDepositInput] = useState<string>("");
   const [withdrawInput, setWithdrawInput] = useState<string>("");
   const [savingsMemo, setSavingsMemo] = useState<string>("");
+  const [taxRateInput, setTaxRateInput] = useState<string>(
+    String(initial.staffList[0]?.taxRate ?? 10.21)
+  );
 
   const [imageFiles, setImageFiles] = useState<File[]>([]);
   const [ocrStatus, setOcrStatus] = useState<string>("");
@@ -569,6 +572,10 @@ export function App() {
       transportPerTrip: 0,
       savingsLogs: [],
     };
+
+  useEffect(() => {
+    setTaxRateInput(String(selectedStaff.taxRate));
+  }, [selectedStaff.id, selectedStaff.taxRate]);
 
   const getStaffWages = (staff: StaffProfile) => ({
     baseWage:
@@ -2141,12 +2148,27 @@ export function App() {
                     <input
                       type="text"
                       inputMode="decimal"
-                      value={String(selectedStaff.taxRate)}
+                      placeholder="10.21"
+                      value={taxRateInput}
                       onChange={(e) => {
                         const cleaned = normalizeDecimalInput(e.target.value);
-                        updateStaff(selectedStaff.id, {
-                          taxRate: cleaned === "" ? 0 : Number(cleaned),
-                        });
+                        setTaxRateInput(cleaned);
+                        if (cleaned !== "" && !cleaned.endsWith(".")) {
+                          const num = Number(cleaned);
+                          if (!Number.isNaN(num)) {
+                            updateStaff(selectedStaff.id, { taxRate: num });
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        const cleaned = normalizeDecimalInput(taxRateInput);
+                        const num =
+                          cleaned === "" || cleaned === "."
+                            ? 0
+                            : Number(cleaned);
+                        const finalNum = Number.isNaN(num) ? 0 : num;
+                        setTaxRateInput(String(finalNum));
+                        updateStaff(selectedStaff.id, { taxRate: finalNum });
                       }}
                       className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
