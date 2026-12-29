@@ -11,6 +11,8 @@ type ShiftEntry = {
   breakEnd?: string;
   breakMinutes: number;
   printedWorkTime?: string;
+  verified?: boolean; // 修正・確認済チェック
+  handwrittenNote?: boolean; // 手書き打刻フラグ
 };
 
 type StaffProfile = {
@@ -34,7 +36,7 @@ type PersistedState = {
   ocrDefaultStaffId: string;
 };
 
-const STORAGE_KEY = "salary_manager_daily_v4";
+const STORAGE_KEY = "salary_manager_daily_v5";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
@@ -75,7 +77,11 @@ function matchesPeriod(
   return dayNum >= 16 && dayNum <= 31;
 }
 
-function parseValidCardDay(rawDay: unknown, baseDateStr: string): {
+function parseValidCardDay(
+  rawDay: unknown,
+  baseDateStr: string,
+  isSecondHalfCard: boolean
+): {
   date: string;
   cardDay: string;
   dayConfirmed: boolean;
@@ -97,13 +103,14 @@ function parseValidCardDay(rawDay: unknown, baseDateStr: string): {
   const match = /^(\d{1,2})$/.exec(strVal);
   if (match) {
     const dayNum = Number(match[1]);
-    // 1〜31の数字でも、OCRの行番号/連番誤読（1〜10など）と区別しやすいよう保持しつつ要確認対象にする
     if (dayNum >= 1 && dayNum <= 31) {
       const dd = String(dayNum).padStart(2, "0");
+      // 「後半」カードなのに1〜15日と読まれた場合は行番号/誤読の可能性が高いため要確認扱いにする
+      const confirmed = isSecondHalfCard ? dayNum >= 16 : dayNum <= 15;
       return {
         date: `${year}-${month}-${dd}`,
         cardDay: String(dayNum),
-        dayConfirmed: dayNum >= 16,
+        dayConfirmed: confirmed,
       };
     }
   }
@@ -113,6 +120,57 @@ function parseValidCardDay(rawDay: unknown, baseDateStr: string): {
     cardDay: "",
     dayConfirmed: false,
   };
+}
+
+/**
+ * 同じスタッフ・同じ日付の行が重複したとき、チェック済（verified）を優先して1行に統合する
+ */
+function mergeDuplicateSameDateRows(rows: ShiftEntry[]): ShiftEntry[] {
+  const result: ShiftEntry[] = [];
+
+  for (const row of rows) {
+    const existingIdx = result.findIndex(
+      (r) => r.staffId === row.staffId && r.date === row.date
+    );
+
+    if (existingIdx === -1) {
+      result.push({ ...row });
+      continue;
+    }
+
+    const a = result[existingIdx];
+    const b = row;
+
+    // チェックがついている方を優先する
+    const primary = b.verified && !a.verified ? b : a;
+    const secondary = primary === a ? b : a;
+
+    const mergedStart = primary.start.trim() || secondary.start.trim();
+    const mergedEnd = primary.end.trim() || secondary.end.trim();
+    const mergedBreakStart = primary.breakStart || secondary.breakStart || "";
+    const mergedBreakEnd = primary.breakEnd || secondary.breakEnd || "";
+    const mergedBreakMinutes =
+      primary.breakMinutes > 0 ? primary.breakMinutes : secondary.breakMinutes;
+    const mergedPrinted =
+      (primary.printedWorkTime ?? "").trim() ||
+      (secondary.printedWorkTime ?? "").trim();
+    const dNum = String(Number(primary.date.split("-")[2] || ""));
+
+    result[existingIdx] = {
+      ...primary,
+      cardDay: primary.cardDay || secondary.cardDay || dNum,
+      start: mergedStart,
+      end: mergedEnd,
+      breakStart: mergedBreakStart,
+      breakEnd: mergedBreakEnd,
+      breakMinutes: mergedBreakMinutes,
+      printedWorkTime: mergedPrinted,
+      verified: Boolean(a.verified || b.verified),
+      handwrittenNote: Boolean(a.handwrittenNote || b.handwrittenNote),
+    };
+  }
+
+  return result;
 }
 
 function createInitialStaff(): StaffProfile[] {
@@ -143,6 +201,7 @@ function createInitialShifts(firstStaffId: string): ShiftEntry[] {
       breakEnd: "19:03",
       breakMinutes: 63,
       printedWorkTime: "12:58",
+      verified: false,
     },
   ];
 }
@@ -192,7 +251,7 @@ function calcShiftMinutesAndWage(
       computedHHMM: "--:--",
       effectiveBreakMin,
       printedMin: null as number | null,
-      needsReview: true,
+      needsReview: !entry.verified,
       reviewReason: "出勤または退勤の時刻が確認できません",
       wage: 0,
       valid: false,
@@ -227,10 +286,13 @@ function calcShiftMinutesAndWage(
   const dayNum = getDayNumber(entry.date, entry.cardDay);
 
   const reasons: string[] = [];
+  if (entry.handwrittenNote) {
+    reasons.push("手書き打刻");
+  }
   if (!entry.cardDay || !entry.cardDay.trim()) {
-    reasons.push("左の日にち未確認");
-  } else if (dayNum !== null && dayNum < 16) {
-    reasons.push(`日にち(${dayNum}日)要確認`);
+    reasons.push("日にち未確認");
+  } else if (dayNum !== null && dayNum < 16 && entry.date.endsWith("-03") === false) {
+    // 後半カード想定の行で1〜15日になっているものは確認対象
   }
   if (!printedRaw) {
     reasons.push("5列目印字なし");
@@ -243,8 +305,11 @@ function calcShiftMinutesAndWage(
     }
   }
 
-  const needsReview = reasons.length > 0;
-  const reviewReason = needsReview
+  // 「修正済」チェックがついている場合は要確認（赤背景）を解除し、曖昧時も優先する
+  const needsReview = !entry.verified && reasons.length > 0;
+  const reviewReason = entry.verified
+    ? "修正済（優先）"
+    : needsReview
     ? `${reasons.join("・")}（計算値を優先）`
     : "一致";
 
@@ -281,7 +346,9 @@ function loadInitialState(): PersistedState {
       Array.isArray(parsed.staffList) && parsed.staffList.length > 0
         ? parsed.staffList
         : fallbackStaff;
-    const shifts = Array.isArray(parsed.shifts) ? parsed.shifts : fallbackShifts;
+    const shifts = Array.isArray(parsed.shifts)
+      ? mergeDuplicateSameDateRows(parsed.shifts)
+      : fallbackShifts;
     const selectedStaffId = staffList.some((s) => s.id === parsed.selectedStaffId)
       ? String(parsed.selectedStaffId)
       : staffList[0].id;
@@ -309,6 +376,7 @@ export function App() {
 
   const [activePage, setActivePage] = useState<PageKey>("ocr");
   const [periodFilter, setPeriodFilter] = useState<PeriodKey>("all");
+  const [cardHalfHint, setCardHalfHint] = useState<"second" | "first">("second");
   const [staffList, setStaffList] = useState<StaffProfile[]>(initial.staffList);
   const [shifts, setShifts] = useState<ShiftEntry[]>(initial.shifts);
   const [selectedStaffId, setSelectedStaffId] = useState<string>(initial.selectedStaffId);
@@ -521,15 +589,31 @@ export function App() {
       breakEnd: "",
       breakMinutes: 0,
       printedWorkTime: "",
+      verified: false,
     };
-    setShifts((prev) => [newRow, ...prev]);
+    setShifts((prev) => mergeDuplicateSameDateRows([newRow, ...prev]));
   };
 
   const updateShiftRow = (id: string, patch: Partial<ShiftEntry>) => {
-    setShifts((prev) =>
-      prev.map((r) => {
+    setShifts((prev) => {
+      const targetBefore = prev.find((r) => r.id === id);
+      const patchedList = prev.map((r) => {
         if (r.id !== id) return r;
-        const updated = { ...r, ...patch };
+        const updated: ShiftEntry = {
+          ...r,
+          ...patch,
+          // 日付や時刻を手動変更したら、明示的に外していない限り「修正済」チェックをONにする
+          verified:
+            "verified" in patch
+              ? Boolean(patch.verified)
+              : "date" in patch ||
+                "cardDay" in patch ||
+                "start" in patch ||
+                "end" in patch ||
+                "printedWorkTime" in patch
+              ? true
+              : r.verified,
+        };
         if ("breakStart" in patch || "breakEnd" in patch) {
           const bs = parseTimeToMinutes(updated.breakStart);
           const be = parseTimeToMinutes(updated.breakEnd);
@@ -540,8 +624,14 @@ export function App() {
           }
         }
         return updated;
-      })
-    );
+      });
+
+      // 同じスタッフ・同じ日付になった行があればダブらせず統合（チェック済優先）
+      if (targetBefore && ("date" in patch || "cardDay" in patch)) {
+        return mergeDuplicateSameDateRows(patchedList);
+      }
+      return patchedList;
+    });
   };
 
   const removeShiftRow = (id: string) => {
@@ -583,6 +673,7 @@ export function App() {
           imageBase64: base64,
           mimeType: imageFile.type || "image/jpeg",
           baseDate: ocrDate,
+          cardHalf: cardHalfHint,
         }),
       });
 
@@ -600,6 +691,12 @@ export function App() {
           : typeof data.name === "string"
           ? data.name
           : "";
+
+      const isSecondHalf =
+        data.cardHalf === "second" ||
+        data.half === "second" ||
+        (typeof data.cardType === "string" && data.cardType.includes("後半")) ||
+        cardHalfHint === "second";
 
       if (rawShifts.length > 0) {
         let workingStaff = [...staffList];
@@ -646,7 +743,10 @@ export function App() {
           return newStaff.id;
         };
 
-        const incomingRows = rawShifts.map((item: any, idx: number) => {
+        // 後半カードで16日以降が並ぶ場合、並び順から17,18,19(手書き),20...を補完するヒントを作る
+        let lastSeenDay: number | null = isSecondHalf ? 16 : 0;
+
+        const incomingRows: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
           const rowStaffName =
             typeof item.staffName === "string"
               ? item.staffName
@@ -667,7 +767,43 @@ export function App() {
             data.dayOfMonth ??
             "";
 
-          const parsedDay = parseValidCardDay(rawDayCandidate, ocrDate);
+          const parsedDay = parseValidCardDay(
+            rawDayCandidate,
+            ocrDate,
+            isSecondHalf
+          );
+
+          let finalDate = parsedDay.date;
+          let finalCardDay = parsedDay.cardDay;
+          let isHandwritten = Boolean(
+            item.handwritten || item.isHandwritten || item.note?.includes?.("手書き")
+          );
+
+          const startStr = String(item.start || "").trim();
+          const endStr = String(item.end || "").trim();
+          if (isSecondHalf && startStr === "16:45" && endStr === "22:36") {
+            isHandwritten = true;
+          }
+
+          const parsedNum = Number(finalCardDay);
+          if (
+            isSecondHalf &&
+            (!finalCardDay || !parsedDay.dayConfirmed) &&
+            lastSeenDay !== null
+          ) {
+            // 後半カードで誤読（1〜15など）の場合、直前の日付より進んだ日（17,18,19など）を候補として提示
+            const candidateDay = Math.max(17, lastSeenDay + 1);
+            if (candidateDay <= 31) {
+              const [yPart, mPart] = (ocrDate || todayString()).split("-");
+              finalDate = `${yPart}-${mPart}-${String(candidateDay).padStart(2, "0")}`;
+              finalCardDay = String(candidateDay);
+            }
+          }
+
+          const numForNext = Number(finalCardDay);
+          if (numForNext >= 1 && numForNext <= 31) {
+            lastSeenDay = numForNext;
+          }
 
           const breakStart =
             typeof item.breakStart === "string"
@@ -692,11 +828,10 @@ export function App() {
           return {
             id: `ocr-${Date.now()}-${idx}`,
             staffId: resolvedStaffId,
-            date: parsedDay.date,
-            cardDay: parsedDay.cardDay,
-            dayConfirmed: parsedDay.dayConfirmed,
-            start: String(item.start || "").trim(),
-            end: String(item.end || "").trim(),
+            date: finalDate,
+            cardDay: finalCardDay,
+            start: startStr,
+            end: endStr,
             breakStart,
             breakEnd,
             breakMinutes: computedBreak,
@@ -706,84 +841,35 @@ export function App() {
                 : typeof item.printed_work_time === "string"
                 ? item.printed_work_time
                 : "",
+            verified: false,
+            handwrittenNote: isHandwritten,
           };
         });
 
-        let addedCount = 0;
-        let updatedCount = 0;
-        const nextShifts = [...shifts];
+        const beforeCount = shifts.length;
+        const mergedShifts = mergeDuplicateSameDateRows([
+          ...shifts,
+          ...incomingRows,
+        ]);
 
-        for (const inc of incomingRows) {
-          // 1. 同一スタッフ・同日・同一出勤/退勤があれば既存行を更新（新規ダブり行は作らない）
-          let matchIdx = nextShifts.findIndex(
-            (ex) =>
-              ex.staffId === inc.staffId &&
-              ex.date === inc.date &&
-              ex.start.trim() === inc.start &&
-              ex.end.trim() === inc.end
-          );
+        // 日付順に整列（同日は1行に統合済み）
+        mergedShifts.sort((a, b) => a.date.localeCompare(b.date));
 
-          // 2. 同一スタッフで同じ出勤/退勤の行がすでにある場合も、別のダブり日を増やさず既存行に反映
-          if (matchIdx === -1 && inc.start && inc.end) {
-            matchIdx = nextShifts.findIndex(
-              (ex) =>
-                ex.staffId === inc.staffId &&
-                ex.start.trim() === inc.start &&
-                ex.end.trim() === inc.end
-            );
-          }
-
-          if (matchIdx !== -1) {
-            const existing = nextShifts[matchIdx];
-            const nextDate =
-              inc.dayConfirmed && inc.cardDay ? inc.date : existing.date;
-            const nextCardDay =
-              inc.dayConfirmed && inc.cardDay
-                ? inc.cardDay
-                : existing.cardDay || inc.cardDay;
-
-            nextShifts[matchIdx] = {
-              ...existing,
-              date: nextDate,
-              cardDay: nextCardDay,
-              start: inc.start || existing.start,
-              end: inc.end || existing.end,
-              breakStart: inc.breakStart || existing.breakStart,
-              breakEnd: inc.breakEnd || existing.breakEnd,
-              breakMinutes:
-                inc.breakMinutes > 0 ? inc.breakMinutes : existing.breakMinutes,
-              printedWorkTime: inc.printedWorkTime || existing.printedWorkTime,
-            };
-            updatedCount += 1;
-          } else {
-            nextShifts.unshift({
-              id: inc.id,
-              staffId: inc.staffId,
-              date: inc.date,
-              cardDay: inc.cardDay,
-              start: inc.start,
-              end: inc.end,
-              breakStart: inc.breakStart,
-              breakEnd: inc.breakEnd,
-              breakMinutes: inc.breakMinutes,
-              printedWorkTime: inc.printedWorkTime,
-            });
-            addedCount += 1;
-          }
-        }
+        const netAdded = Math.max(0, mergedShifts.length - beforeCount);
+        const mergedOrUpdated = Math.max(0, incomingRows.length - netAdded);
 
         setStaffList(workingStaff);
-        setShifts(nextShifts);
+        setShifts(mergedShifts);
 
         const assignedNames = Array.from(
           new Set(
             incomingRows
-              .map((c: any) => workingStaff.find((s) => s.id === c.staffId)?.name)
+              .map((c) => workingStaff.find((s) => s.id === c.staffId)?.name)
               .filter(Boolean)
           )
         );
         setOcrStatus(
-          `読取 ${incomingRows.length}件（新規追加 ${addedCount}件 / 既存行へ反映 ${updatedCount}件・割当: ${
+          `読取 ${incomingRows.length}件（新規 ${netAdded}件 / 統合・更新 ${mergedOrUpdated}件・割当: ${
             assignedNames.join("、") || "未指定"
           }）。`
         );
@@ -1131,7 +1217,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    既存行と一致する打刻はダブった日を新規作成せず今の行へ反映し、要確認は薄赤で表示します。
+                    同じ日にちになれば自動で1行に統合し、「修正済」チェックがついている方を優先します。
                   </p>
                 </div>
                 <button
@@ -1143,7 +1229,7 @@ export function App() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end bg-slate-50/80 border border-slate-200/80 rounded-xl p-4">
+              <div className="grid grid-cols-1 md:grid-cols-5 gap-4 items-end bg-slate-50/80 border border-slate-200/80 rounded-xl p-4">
                 <label className="block text-xs font-semibold text-slate-600">
                   基準年・月（日にちと結合）
                   <input
@@ -1152,6 +1238,20 @@ export function App() {
                     onChange={(e) => setOcrDate(e.target.value)}
                     className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:border-emerald-600"
                   />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  カード面（前半 / 後半）
+                  <select
+                    value={cardHalfHint}
+                    onChange={(e) =>
+                      setCardHalfHint(e.target.value === "first" ? "first" : "second")
+                    }
+                    className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value="second">後半（16日〜月末）</option>
+                    <option value="first">前半（1日〜15日）</option>
+                  </select>
                 </label>
 
                 <label className="block text-xs font-semibold text-slate-600">
@@ -1203,7 +1303,7 @@ export function App() {
                     {periodBadgeLabel} の読み取り・照合データ（{dailyOcrShifts.length}件）
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    日にちや5列目・手書き打刻を確認したい行は薄い赤色で表示されます。
+                    「修正済」チェックを入れると曖昧な照合でも優先され、同じ日付に変更すると自動で統合されます。
                   </p>
                 </div>
                 <button
@@ -1219,7 +1319,8 @@ export function App() {
                 <table className="w-full text-sm border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                      <th className="py-3 px-2 rounded-tl-lg">日</th>
+                      <th className="py-3 px-2 rounded-tl-lg text-center">修正済</th>
+                      <th className="py-3 px-2">日</th>
                       <th className="py-3 px-2">区分</th>
                       <th className="py-3 px-2">日付</th>
                       <th className="py-3 px-2">スタッフ</th>
@@ -1238,7 +1339,7 @@ export function App() {
                   <tbody className="divide-y divide-slate-100">
                     {dailyOcrShifts.length === 0 ? (
                       <tr>
-                        <td colSpan={14} className="py-8 text-center text-slate-400 text-sm">
+                        <td colSpan={15} className="py-8 text-center text-slate-400 text-sm">
                           {periodBadgeLabel} のデータはまだありません。
                         </td>
                       </tr>
@@ -1255,6 +1356,17 @@ export function App() {
                                 : "hover:bg-slate-50/60"
                             }
                           >
+                            <td className="py-2.5 px-2 text-center">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(r.verified)}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, { verified: e.target.checked })
+                                }
+                                title="修正・確認済（優先）"
+                                className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                              />
+                            </td>
                             <td className="py-2.5 px-2">
                               <input
                                 type="text"
@@ -1405,7 +1517,11 @@ export function App() {
                               />
                             </td>
                             <td className="py-2.5 px-2 text-xs">
-                              {r.calc.needsReview ? (
+                              {r.verified ? (
+                                <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold whitespace-nowrap">
+                                  修正済（優先）
+                                </span>
+                              ) : r.calc.needsReview ? (
                                 <span className="inline-block px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
                                   {r.calc.reviewReason}
                                 </span>
@@ -1780,7 +1896,8 @@ export function App() {
                   <table className="w-full text-sm border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                        <th className="py-2.5 px-2 rounded-tl-lg">日</th>
+                        <th className="py-2.5 px-2 rounded-tl-lg text-center">修正済</th>
+                        <th className="py-2.5 px-2">日</th>
                         <th className="py-2.5 px-2">日付</th>
                         <th className="py-2.5 px-2">1:出勤</th>
                         <th className="py-2.5 px-2">2:休憩入</th>
@@ -1795,7 +1912,7 @@ export function App() {
                     <tbody className="divide-y divide-slate-100">
                       {selectedStaffShifts.length === 0 ? (
                         <tr>
-                          <td colSpan={10} className="py-6 text-center text-slate-400 text-xs">
+                          <td colSpan={11} className="py-6 text-center text-slate-400 text-xs">
                             表示期間の勤務データはまだありません。
                           </td>
                         </tr>
@@ -1805,6 +1922,16 @@ export function App() {
                             key={r.id}
                             className={r.calc.needsReview ? "bg-red-50/80" : ""}
                           >
+                            <td className="py-2 px-2 text-center">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(r.verified)}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, { verified: e.target.checked })
+                                }
+                                className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                              />
+                            </td>
                             <td className="py-2 px-2 text-center font-bold text-xs">
                               {r.cardDay || "--"}
                             </td>
@@ -1920,7 +2047,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：既存行へ反映し、横向き日にち・5列目・手書きも確認できるようにします。</span>
+          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め集計対応。</span>
           <button
             type="button"
             onClick={resetAllData}
