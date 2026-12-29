@@ -87,17 +87,27 @@ export default async function handler(req: any, res: any) {
     const cleaned = rawText.replace(/```json|```/g, '').trim();
     const parsed = JSON.parse(cleaned);
 
-    // フロントエンド（App.tsx）がどちらの項目名でも受け取れるように互換性を持たせる
-    if (Array.isArray(parsed.rows)) {
-      parsed.rows = parsed.rows.map((row: any) => ({
-        ...row,
-        breakIn: row.breakStart ?? row.breakIn ?? '',
-        breakOut: row.breakEnd ?? row.breakOut ?? '',
-        total: row.printedWorkTime ?? row.total ?? '',
-      }));
-    }
+    const rawRows = Array.isArray(parsed.rows) ? parsed.rows : [];
+    const staffName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
 
-    return res.status(200).json(parsed);
+    // App.tsx が期待している shifts 形式へ変換
+    const shifts = rawRows.map((row: any) => ({
+      staffName,
+      date: '', // App.tsx 側の処理対象日(ocrDate)を使わせるため空文字
+      start: row.in ?? row.start ?? '',
+      end: row.out ?? row.end ?? '',
+      breakStart: row.breakStart ?? row.breakIn ?? '',
+      breakEnd: row.breakEnd ?? row.breakOut ?? '',
+      printedWorkTime: row.printedWorkTime ?? row.total ?? '',
+      day: row.day ?? '',
+      isHandwrittenRow: Boolean(row.isHandwrittenRow),
+    }));
+
+    return res.status(200).json({
+      ...parsed,
+      rows: rawRows,
+      shifts,
+    });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'サーバーエラー' });
   }
