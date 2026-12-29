@@ -36,7 +36,7 @@ type PersistedState = {
   ocrDefaultStaffId: string;
 };
 
-const STORAGE_KEY = "salary_manager_daily_v5";
+const STORAGE_KEY = "salary_manager_daily_v6";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
@@ -77,14 +77,13 @@ function matchesPeriod(
   return dayNum >= 16 && dayNum <= 31;
 }
 
-function parseValidCardDay(
+function parseExplicitDay(
   rawDay: unknown,
-  baseDateStr: string,
-  isSecondHalfCard: boolean
+  baseDateStr: string
 ): {
   date: string;
   cardDay: string;
-  dayConfirmed: boolean;
+  found: boolean;
 } {
   const fallbackDate = baseDateStr || todayString();
   const [yPart, mPart] = fallbackDate.split("-");
@@ -95,21 +94,20 @@ function parseValidCardDay(
     const clean = rawDay.trim();
     const dNum = Number(clean.split("-")[2] || "");
     if (dNum >= 1 && dNum <= 31) {
-      return { date: clean, cardDay: String(dNum), dayConfirmed: true };
+      return { date: clean, cardDay: String(dNum), found: true };
     }
   }
 
   const strVal = rawDay == null ? "" : String(rawDay).trim();
-  const match = /^(\d{1,2})$/.exec(strVal);
+  const match = /(\d{1,2})/.exec(strVal);
   if (match) {
     const dayNum = Number(match[1]);
     if (dayNum >= 1 && dayNum <= 31) {
       const dd = String(dayNum).padStart(2, "0");
-      const confirmed = isSecondHalfCard ? dayNum >= 16 : dayNum <= 15;
       return {
         date: `${year}-${month}-${dd}`,
         cardDay: String(dayNum),
-        dayConfirmed: confirmed,
+        found: true,
       };
     }
   }
@@ -117,7 +115,7 @@ function parseValidCardDay(
   return {
     date: fallbackDate,
     cardDay: "",
-    dayConfirmed: false,
+    found: false,
   };
 }
 
@@ -735,8 +733,7 @@ export function App() {
           return newStaff.id;
         };
 
-        let lastSeenDay: number | null = isSecondHalf ? 16 : 0;
-
+        // 休み行（20日など）を飛ばしてズレないよう、勝手に連番を足さず明示された日番号のみ採用する
         const incomingRows: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
           const rowStaffName =
             typeof item.staffName === "string"
@@ -753,46 +750,21 @@ export function App() {
             item.day ??
             item.dayOfMonth ??
             item.cardDay ??
+            item.rowNumber ??
+            item.lineNumber ??
             item.date ??
-            data.day ??
-            data.dayOfMonth ??
             "";
 
-          const parsedDay = parseValidCardDay(
-            rawDayCandidate,
-            ocrDate,
-            isSecondHalf
-          );
-
-          let finalDate = parsedDay.date;
-          let finalCardDay = parsedDay.cardDay;
-          let isHandwritten = Boolean(
-            item.handwritten || item.isHandwritten || item.note?.includes?.("手書き")
-          );
+          const parsedDay = parseExplicitDay(rawDayCandidate, ocrDate);
 
           const startStr = String(item.start || "").trim();
           const endStr = String(item.end || "").trim();
-          if (isSecondHalf && startStr === "16:45" && endStr === "22:36") {
-            isHandwritten = true;
-          }
-
-          if (
-            isSecondHalf &&
-            (!finalCardDay || !parsedDay.dayConfirmed) &&
-            lastSeenDay !== null
-          ) {
-            const candidateDay = Math.max(17, lastSeenDay + 1);
-            if (candidateDay <= 31) {
-              const [yPart, mPart] = (ocrDate || todayString()).split("-");
-              finalDate = `${yPart}-${mPart}-${String(candidateDay).padStart(2, "0")}`;
-              finalCardDay = String(candidateDay);
-            }
-          }
-
-          const numForNext = Number(finalCardDay);
-          if (numForNext >= 1 && numForNext <= 31) {
-            lastSeenDay = numForNext;
-          }
+          const isHandwritten = Boolean(
+            item.handwritten ||
+              item.isHandwritten ||
+              item.note?.includes?.("手書き") ||
+              (isSecondHalf && startStr === "16:45" && endStr === "22:36")
+          );
 
           const breakStart =
             typeof item.breakStart === "string"
@@ -817,8 +789,8 @@ export function App() {
           return {
             id: `ocr-${Date.now()}-${idx}`,
             staffId: resolvedStaffId,
-            date: finalDate,
-            cardDay: finalCardDay,
+            date: parsedDay.date,
+            cardDay: parsedDay.cardDay,
             start: startStr,
             end: endStr,
             breakStart,
@@ -859,7 +831,7 @@ export function App() {
         setOcrStatus(
           `読取 ${incomingRows.length}件（新規 ${netAdded}件 / 統合・更新 ${mergedOrUpdated}件・割当: ${
             assignedNames.join("、") || "未指定"
-          }）。`
+          }）。休み日は自動補完せずカード表記のまま表示しています。`
         );
       } else {
         setOcrStatus("シフト行を検出できませんでした。手動で追加してください。");
@@ -1205,7 +1177,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    同じ日にちになれば自動で1行に統合し、「修正済」チェックがついている方を優先します。
+                    休み日の自動連番は行わず、同日は自動統合し、「修正済」チェックがついている方を優先します。
                   </p>
                 </div>
                 <button
