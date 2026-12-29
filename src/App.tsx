@@ -36,7 +36,7 @@ type PersistedState = {
   ocrDefaultStaffId: string;
 };
 
-const STORAGE_KEY = "salary_manager_daily_v6";
+const STORAGE_KEY = "salary_manager_daily_v7";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
@@ -77,9 +77,13 @@ function matchesPeriod(
   return dayNum >= 16 && dayNum <= 31;
 }
 
-function parseExplicitDay(
+/**
+ * カードが「後半」のとき、1〜15で返ってきた行番号/日を 16〜30 に変換する
+ */
+function resolveDayForCardHalf(
   rawDay: unknown,
-  baseDateStr: string
+  baseDateStr: string,
+  isSecondHalf: boolean
 ): {
   date: string;
   cardDay: string;
@@ -92,17 +96,29 @@ function parseExplicitDay(
 
   if (typeof rawDay === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rawDay.trim())) {
     const clean = rawDay.trim();
-    const dNum = Number(clean.split("-")[2] || "");
+    const parts = clean.split("-");
+    let dNum = Number(parts[2] || "");
     if (dNum >= 1 && dNum <= 31) {
-      return { date: clean, cardDay: String(dNum), found: true };
+      if (isSecondHalf && dNum <= 15) {
+        dNum = Math.min(31, dNum + 15);
+      }
+      const dd = String(dNum).padStart(2, "0");
+      return {
+        date: `${parts[0]}-${parts[1]}-${dd}`,
+        cardDay: String(dNum),
+        found: true,
+      };
     }
   }
 
   const strVal = rawDay == null ? "" : String(rawDay).trim();
   const match = /(\d{1,2})/.exec(strVal);
   if (match) {
-    const dayNum = Number(match[1]);
+    let dayNum = Number(match[1]);
     if (dayNum >= 1 && dayNum <= 31) {
+      if (isSecondHalf && dayNum <= 15) {
+        dayNum = Math.min(31, dayNum + 15);
+      }
       const dd = String(dayNum).padStart(2, "0");
       return {
         date: `${year}-${month}-${dd}`,
@@ -682,11 +698,24 @@ export function App() {
           ? data.name
           : "";
 
+      const detectedHalfRaw = String(
+        data.cardHalf ?? data.half ?? data.cardType ?? ""
+      );
       const isSecondHalf =
-        data.cardHalf === "second" ||
-        data.half === "second" ||
-        (typeof data.cardType === "string" && data.cardType.includes("後半")) ||
-        cardHalfHint === "second";
+        detectedHalfRaw === "second" ||
+        detectedHalfRaw.includes("後半") ||
+        (detectedHalfRaw !== "first" &&
+          !detectedHalfRaw.includes("前半") &&
+          cardHalfHint === "second");
+
+      if (isSecondHalf) {
+        setCardHalfHint("second");
+      } else if (
+        detectedHalfRaw === "first" ||
+        detectedHalfRaw.includes("前半")
+      ) {
+        setCardHalfHint("first");
+      }
 
       if (rawShifts.length > 0) {
         let workingStaff = [...staffList];
@@ -733,7 +762,6 @@ export function App() {
           return newStaff.id;
         };
 
-        // 休み行（20日など）を飛ばしてズレないよう、勝手に連番を足さず明示された日番号のみ採用する
         const incomingRows: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
           const rowStaffName =
             typeof item.staffName === "string"
@@ -755,7 +783,11 @@ export function App() {
             item.date ??
             "";
 
-          const parsedDay = parseExplicitDay(rawDayCandidate, ocrDate);
+          const parsedDay = resolveDayForCardHalf(
+            rawDayCandidate,
+            ocrDate,
+            isSecondHalf
+          );
 
           const startStr = String(item.start || "").trim();
           const endStr = String(item.end || "").trim();
@@ -829,9 +861,11 @@ export function App() {
           )
         );
         setOcrStatus(
-          `読取 ${incomingRows.length}件（新規 ${netAdded}件 / 統合・更新 ${mergedOrUpdated}件・割当: ${
+          `読取 ${incomingRows.length}件（${
+            isSecondHalf ? "後半（16日〜）" : "前半（1〜15日）"
+          }・新規 ${netAdded}件 / 統合・更新 ${mergedOrUpdated}件・割当: ${
             assignedNames.join("、") || "未指定"
-          }）。休み日は自動補完せずカード表記のまま表示しています。`
+          }）。`
         );
       } else {
         setOcrStatus("シフト行を検出できませんでした。手動で追加してください。");
@@ -1177,7 +1211,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    休み日の自動連番は行わず、同日は自動統合し、「修正済」チェックがついている方を優先します。
+                    カードに「後半」とある場合（または「後半」選択時）は16日〜として処理し、同日は自動統合、「修正済」を優先します。
                   </p>
                 </div>
                 <button
