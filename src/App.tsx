@@ -77,9 +77,6 @@ function matchesPeriod(
   return dayNum >= 16 && dayNum <= 31;
 }
 
-/**
- * カードが「後半」のとき、1〜15で返ってきた行番号/日を 16〜30 に変換する
- */
 function resolveDayForCardHalf(
   rawDay: unknown,
   baseDateStr: string,
@@ -135,9 +132,6 @@ function resolveDayForCardHalf(
   };
 }
 
-/**
- * 同じスタッフ・同じ日付の行が重複したとき、チェック済（verified）を優先して1行に統合する
- */
 function mergeDuplicateSameDateRows(rows: ShiftEntry[]): ShiftEntry[] {
   const result: ShiftEntry[] = [];
 
@@ -393,7 +387,7 @@ export function App() {
     initial.ocrDefaultStaffId
   );
 
-  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [imageFiles, setImageFiles] = useState<File[]>([]);
   const [ocrStatus, setOcrStatus] = useState<string>("");
   const [isLoadingOcr, setIsLoadingOcr] = useState<boolean>(false);
   const [staffFilter, setStaffFilter] = useState<string>("");
@@ -650,9 +644,8 @@ export function App() {
   };
 
   const handleOcrRead = async () => {
-    if (!imageFile) return;
+    if (imageFiles.length === 0) return;
     setIsLoadingOcr(true);
-    setOcrStatus("タイムカード画像を読み取り中...");
 
     const normalizeName = (raw: string) =>
       raw
@@ -661,217 +654,193 @@ export function App() {
         .trim()
         .toLowerCase();
 
+    let workingStaff = [...staffList];
+    let workingShifts = [...shifts];
+    let successCount = 0;
+    let totalReadRows = 0;
+    const errorMessages: string[] = [];
+
     try {
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const res = String(reader.result || "");
-          resolve(res.split(",")[1] || "");
-        };
-        reader.onerror = reject;
-        reader.readAsDataURL(imageFile);
-      });
-
-      const response = await fetch("/api/read-timecard", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imageBase64: base64,
-          mimeType: imageFile.type || "image/jpeg",
-          baseDate: ocrDate,
-          cardHalf: cardHalfHint,
-        }),
-      });
-
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error || "OCR処理に失敗しました");
-      }
-
-      const rawShifts = Array.isArray(data.shifts) ? data.shifts : [];
-      const topLevelName =
-        typeof data.staffName === "string"
-          ? data.staffName
-          : typeof data.employeeName === "string"
-          ? data.employeeName
-          : typeof data.name === "string"
-          ? data.name
-          : "";
-
-      const detectedHalfRaw = String(
-        data.cardHalf ?? data.half ?? data.cardType ?? ""
-      );
-      const isSecondHalf =
-        detectedHalfRaw === "second" ||
-        detectedHalfRaw.includes("後半") ||
-        (detectedHalfRaw !== "first" &&
-          !detectedHalfRaw.includes("前半") &&
-          cardHalfHint === "second");
-
-      if (isSecondHalf) {
-        setCardHalfHint("second");
-      } else if (
-        detectedHalfRaw === "first" ||
-        detectedHalfRaw.includes("前半")
-      ) {
-        setCardHalfHint("first");
-      }
-
-      if (rawShifts.length > 0) {
-        let workingStaff = [...staffList];
-        const resolveStaffForRow = (rowNameRaw: string): string => {
-          const candidateRaw = (rowNameRaw || topLevelName || "").trim();
-          const normCandidate = normalizeName(candidateRaw);
-
-          if (!normCandidate) {
-            return ocrDefaultStaffId;
-          }
-
-          const exactOrPartial = workingStaff.find((s) => {
-            const normStaff = normalizeName(s.name);
-            if (!normStaff || /^スタッフ\d+$/.test(normStaff)) return false;
-            return (
-              normStaff === normCandidate ||
-              normStaff.includes(normCandidate) ||
-              normCandidate.includes(normStaff)
-            );
-          });
-          if (exactOrPartial) {
-            return exactOrPartial.id;
-          }
-
-          const placeholderIdx = workingStaff.findIndex((s) =>
-            /^スタッフ\s*\d+$/.test(s.name.trim())
-          );
-          if (placeholderIdx !== -1) {
-            const updated = { ...workingStaff[placeholderIdx], name: candidateRaw };
-            workingStaff[placeholderIdx] = updated;
-            return updated.id;
-          }
-
-          const nextNum = workingStaff.length + 1;
-          const code = String(nextNum).padStart(3, "0");
-          const newStaff: StaffProfile = {
-            id: `staff-${Date.now()}-${workingStaff.length}`,
-            code,
-            name: candidateRaw,
-            taxRate: 10.21,
-            otherDeduction: 0,
-          };
-          workingStaff = [...workingStaff, newStaff];
-          return newStaff.id;
-        };
-
-        const incomingRows: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
-          const rowStaffName =
-            typeof item.staffName === "string"
-              ? item.staffName
-              : typeof item.employeeName === "string"
-              ? item.employeeName
-              : typeof item.name === "string"
-              ? item.name
-              : "";
-
-          const resolvedStaffId = resolveStaffForRow(rowStaffName);
-
-          const rawDayCandidate =
-            item.day ??
-            item.dayOfMonth ??
-            item.cardDay ??
-            item.rowNumber ??
-            item.lineNumber ??
-            item.date ??
-            "";
-
-          const parsedDay = resolveDayForCardHalf(
-            rawDayCandidate,
-            ocrDate,
-            isSecondHalf
-          );
-
-          const startStr = String(item.start || "").trim();
-          const endStr = String(item.end || "").trim();
-          const isHandwritten = Boolean(
-            item.handwritten ||
-              item.isHandwritten ||
-              item.note?.includes?.("手書き") ||
-              (isSecondHalf && startStr === "16:45" && endStr === "22:36")
-          );
-
-          const breakStart =
-            typeof item.breakStart === "string"
-              ? item.breakStart
-              : typeof item.break_start === "string"
-              ? item.break_start
-              : "";
-          const breakEnd =
-            typeof item.breakEnd === "string"
-              ? item.breakEnd
-              : typeof item.break_end === "string"
-              ? item.break_end
-              : "";
-          const bsMin = parseTimeToMinutes(breakStart);
-          const beMin = parseTimeToMinutes(breakEnd);
-          let computedBreak = Number(item.breakMinutes ?? item.break_minutes ?? 0);
-          if (bsMin !== null && beMin !== null) {
-            const eMin = beMin < bsMin ? beMin + 24 * 60 : beMin;
-            computedBreak = Math.max(0, eMin - bsMin);
-          }
-
-          return {
-            id: `ocr-${Date.now()}-${idx}`,
-            staffId: resolvedStaffId,
-            date: parsedDay.date,
-            cardDay: parsedDay.cardDay,
-            start: startStr,
-            end: endStr,
-            breakStart,
-            breakEnd,
-            breakMinutes: computedBreak,
-            printedWorkTime:
-              typeof item.printedWorkTime === "string"
-                ? item.printedWorkTime
-                : typeof item.printed_work_time === "string"
-                ? item.printed_work_time
-                : "",
-            verified: false,
-            handwrittenNote: isHandwritten,
-          };
-        });
-
-        const beforeCount = shifts.length;
-        const mergedShifts = mergeDuplicateSameDateRows([
-          ...shifts,
-          ...incomingRows,
-        ]);
-
-        mergedShifts.sort((a, b) => a.date.localeCompare(b.date));
-
-        const netAdded = Math.max(0, mergedShifts.length - beforeCount);
-        const mergedOrUpdated = Math.max(0, incomingRows.length - netAdded);
-
-        setStaffList(workingStaff);
-        setShifts(mergedShifts);
-
-        const assignedNames = Array.from(
-          new Set(
-            incomingRows
-              .map((c) => workingStaff.find((s) => s.id === c.staffId)?.name)
-              .filter(Boolean)
-          )
-        );
+      for (let fileIdx = 0; fileIdx < imageFiles.length; fileIdx++) {
+        const currentFile = imageFiles[fileIdx];
         setOcrStatus(
-          `読取 ${incomingRows.length}件（${
-            isSecondHalf ? "後半（16日〜）" : "前半（1〜15日）"
-          }・新規 ${netAdded}件 / 統合・更新 ${mergedOrUpdated}件・割当: ${
-            assignedNames.join("、") || "未指定"
-          }）。`
+          `読み取り中 (${fileIdx + 1} / ${imageFiles.length}枚目): ${currentFile.name}`
+        );
+
+        try {
+          const base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || "");
+              resolve(res.split(",")[1] || "");
+            };
+            reader.onerror = reject;
+            reader.readAsDataURL(currentFile);
+          });
+
+          const response = await fetch("/api/read-timecard", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              imageBase64: base64,
+              mimeType: currentFile.type || "image/jpeg",
+              baseDate: ocrDate,
+              cardHalf: cardHalfHint,
+            }),
+          });
+
+          const data = await response.json();
+          if (!response.ok) {
+            throw new Error(data?.error || "OCR処理に失敗しました");
+          }
+
+          const rawShifts = Array.isArray(data.shifts) ? data.shifts : [];
+          const topLevelName = String(
+            data.staffName ?? data.employeeName ?? data.name ?? ""
+          ).trim();
+
+          const detectedHalfRaw = String(
+            data.cardHalf ?? data.half ?? data.cardType ?? ""
+          );
+          const isSecondHalf =
+            detectedHalfRaw === "second" ||
+            detectedHalfRaw.includes("後半") ||
+            (detectedHalfRaw !== "first" &&
+              !detectedHalfRaw.includes("前半") &&
+              cardHalfHint === "second");
+
+          const resolveStaffForRow = (rowNameRaw: string): string => {
+            const candidateRaw = (rowNameRaw || topLevelName || "").trim();
+            const normCandidate = normalizeName(candidateRaw);
+            if (!normCandidate) return ocrDefaultStaffId;
+
+            const exactOrPartial = workingStaff.find((s) => {
+              const normStaff = normalizeName(s.name);
+              if (!normStaff || /^スタッフ\d+$/.test(normStaff)) return false;
+              return (
+                normStaff === normCandidate ||
+                normStaff.includes(normCandidate) ||
+                normCandidate.includes(normStaff)
+              );
+            });
+            if (exactOrPartial) return exactOrPartial.id;
+
+            const placeholderIdx = workingStaff.findIndex((s) =>
+              /^スタッフ\s*\d+$/.test(s.name.trim())
+            );
+            if (placeholderIdx !== -1) {
+              const updated = {
+                ...workingStaff[placeholderIdx],
+                name: candidateRaw,
+              };
+              workingStaff[placeholderIdx] = updated;
+              return updated.id;
+            }
+
+            const nextNum = workingStaff.length + 1;
+            const code = String(nextNum).padStart(3, "0");
+            const newStaff: StaffProfile = {
+              id: `staff-${Date.now()}-${workingStaff.length}`,
+              code,
+              name: candidateRaw,
+              taxRate: 10.21,
+              otherDeduction: 0,
+            };
+            workingStaff = [...workingStaff, newStaff];
+            return newStaff.id;
+          };
+
+          const incomingRows: ShiftEntry[] = rawShifts.map(
+            (item: any, idx: number) => {
+              const rowStaffName = String(
+                item.staffName ?? item.employeeName ?? item.name ?? ""
+              ).trim();
+              const resolvedStaffId = resolveStaffForRow(rowStaffName);
+
+              const rawDayCandidate =
+                item.day ??
+                item.dayOfMonth ??
+                item.cardDay ??
+                item.rowNumber ??
+                item.lineNumber ??
+                item.date ??
+                "";
+
+              const parsedDay = resolveDayForCardHalf(
+                rawDayCandidate,
+                ocrDate,
+                isSecondHalf
+              );
+
+              const startStr = String(item.start || "").trim();
+              const endStr = String(item.end || "").trim();
+              const isHandwritten = Boolean(
+                item.handwritten ||
+                  item.isHandwritten ||
+                  item.note?.includes?.("手書き") ||
+                  (isSecondHalf && startStr === "16:45" && endStr === "22:36")
+              );
+
+              const breakStart = String(
+                item.breakStart ?? item.break_start ?? ""
+              );
+              const breakEnd = String(item.breakEnd ?? item.break_end ?? "");
+              const bsMin = parseTimeToMinutes(breakStart);
+              const beMin = parseTimeToMinutes(breakEnd);
+              let computedBreak = Number(
+                item.breakMinutes ?? item.break_minutes ?? 0
+              );
+              if (bsMin !== null && beMin !== null) {
+                const eMin = beMin < bsMin ? beMin + 24 * 60 : beMin;
+                computedBreak = Math.max(0, eMin - bsMin);
+              }
+
+              return {
+                id: `ocr-${Date.now()}-${fileIdx}-${idx}`,
+                staffId: resolvedStaffId,
+                date: parsedDay.date,
+                cardDay: parsedDay.cardDay,
+                start: startStr,
+                end: endStr,
+                breakStart,
+                breakEnd,
+                breakMinutes: computedBreak,
+                printedWorkTime: String(
+                  item.printedWorkTime ?? item.printed_work_time ?? ""
+                ),
+                verified: false,
+                handwrittenNote: isHandwritten,
+              };
+            }
+          );
+
+          workingShifts = mergeDuplicateSameDateRows([
+            ...workingShifts,
+            ...incomingRows,
+          ]);
+          workingShifts.sort((a, b) => a.date.localeCompare(b.date));
+
+          setStaffList([...workingStaff]);
+          setShifts([...workingShifts]);
+
+          successCount += 1;
+          totalReadRows += incomingRows.length;
+        } catch (err: any) {
+          errorMessages.push(
+            `${currentFile.name}: ${err?.message || "失敗"}`
+          );
+        }
+      }
+
+      if (errorMessages.length > 0) {
+        setOcrStatus(
+          `${imageFiles.length}枚中 ${successCount}枚成功（計${totalReadRows}件）。失敗: ${errorMessages.join(" / ")}`
         );
       } else {
-        setOcrStatus("シフト行を検出できませんでした。手動で追加してください。");
+        setOcrStatus(
+          `${successCount}枚の画像をすべて読み取り、合計 ${totalReadRows}件を自動振り分けしました。`
+        );
       }
-    } catch (err: any) {
-      setOcrStatus(`エラー: ${err?.message || "読み取りに失敗しました"}`);
     } finally {
       setIsLoadingOcr(false);
     }
@@ -1264,22 +1233,34 @@ export function App() {
                 </label>
 
                 <label className="block text-xs font-semibold text-slate-600">
-                  タイムカード画像
+                  タイムカード画像（複数選択可）
                   <input
                     type="file"
                     accept="image/*"
-                    onChange={(e) => setImageFile(e.target.files?.[0] || null)}
+                    multiple
+                    onChange={(e) =>
+                      setImageFiles(Array.from(e.target.files || []))
+                    }
                     className="mt-1.5 block w-full text-xs text-slate-600 file:mr-2.5 file:py-2 file:px-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:text-slate-700 file:font-semibold hover:file:bg-slate-50"
                   />
+                  {imageFiles.length > 0 && (
+                    <span className="block mt-1 text-[11px] text-emerald-700 font-semibold">
+                      {imageFiles.length}枚選択中
+                    </span>
+                  )}
                 </label>
 
                 <button
                   type="button"
                   onClick={handleOcrRead}
-                  disabled={!imageFile || isLoadingOcr}
+                  disabled={imageFiles.length === 0 || isLoadingOcr}
                   className="w-full px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-40 transition-colors"
                 >
-                  {isLoadingOcr ? "読み取り中..." : "画像を読み取る"}
+                  {isLoadingOcr
+                    ? "読み取り中..."
+                    : imageFiles.length > 1
+                    ? `${imageFiles.length}枚をまとめて読み取る`
+                    : "画像を読み取る"}
                 </button>
               </div>
 
