@@ -16,15 +16,22 @@ export default async function handler(req: any, res: any) {
     }
 
     const prompt = `
-あなたはタイムカード（機械印字および手書き）を正確に読み取るOCRアシスタントです。
+あなたはタイムカード（VTカードなど、機械印字および手書き）を正確に読み取るOCRアシスタントです。
 画像から「氏名」「期間（前半/後半）」「手書きかどうか」「各日の打刻データ」を読み取り、JSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
 
 読み取りルール:
 1. 印字または手書きで記載がある行だけ抽出してください。
-2. 1列目=出勤(in)、2列目=休憩入(breakIn)、3列目=休憩出(breakOut)、4列目=退勤(out)、5列目=日計(total) です。時刻は "HH:MM"（例: "08:32", "22:33"）に揃えてください。空欄は "" にしてください。
-3. 手書き文字や、合計欄が空欄・手書きの場合は、出勤・休憩入・休憩出・退勤から実働時間（分）を計算して "HH:MM" 形式で total を算出・補完してください（休憩入・休憩出がある場合はその差分を差し引く）。
-4. 氏名はスペースを除いた読みやすい文字列（例: "小谷彰宏"）で返してください。ピンや影があっても推測できる場合は読み取ってください。
-5. 期間は "前半" または "後半"（不明な場合は ""）を返してください。
+2. 列の定義（VTカード）:
+   - 1列目 = 出勤(in)
+   - 2列目 = 休憩開始(breakStart)
+   - 3列目 = 休憩終了(breakEnd)
+   - 4列目 = 退勤(out)
+   - 5列目 = 印字された勤務時間・日計(printedWorkTime)
+   - 6列目以降は不明のため無視してください。
+3. 時刻・時間は "HH:MM"（例: "08:32", "22:33", "12:58"）に揃えてください。空欄や読取不可の項目は推測や計算で埋めず、必ず ""（空文字）にしてください。
+4. 特に5列目(printedWorkTime)は、**絶対に自分で計算して補完しないでください**。カード上に実際に書かれている（印字されている）数字だけをそのまま返してください。照合に使うため非常に重要です。
+5. 氏名はスペースを除いた読みやすい文字列（例: "小谷彰宏"）で返してください。
+6. 期間は "前半" または "後半"（不明な場合は ""）を返してください。
 
 出力JSONスキーマ:
 {
@@ -35,10 +42,10 @@ export default async function handler(req: any, res: any) {
     {
       "day": "16",
       "in": "08:32",
-      "breakIn": "18:00",
-      "breakOut": "19:03",
+      "breakStart": "18:00",
+      "breakEnd": "19:03",
       "out": "22:33",
-      "total": "12:58",
+      "printedWorkTime": "12:58",
       "isHandwrittenRow": false
     }
   ]
@@ -78,7 +85,19 @@ export default async function handler(req: any, res: any) {
 
     const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     const cleaned = rawText.replace(/```json|```/g, '').trim();
-    return res.status(200).json(JSON.parse(cleaned));
+    const parsed = JSON.parse(cleaned);
+
+    // フロントエンド（App.tsx）がどちらの項目名でも受け取れるように互換性を持たせる
+    if (Array.isArray(parsed.rows)) {
+      parsed.rows = parsed.rows.map((row: any) => ({
+        ...row,
+        breakIn: row.breakStart ?? row.breakIn ?? '',
+        breakOut: row.breakEnd ?? row.breakOut ?? '',
+        total: row.printedWorkTime ?? row.total ?? '',
+      }));
+    }
+
+    return res.status(200).json(parsed);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'サーバーエラー' });
   }
