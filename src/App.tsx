@@ -4,6 +4,7 @@ type ShiftEntry = {
   id: string;
   staffId: string;
   date: string;
+  cardDay?: string; // 印字左側の横向き日にち（例: "18"）
   start: string;
   end: string;
   breakStart?: string;
@@ -32,7 +33,7 @@ type PersistedState = {
   ocrDefaultStaffId: string;
 };
 
-const STORAGE_KEY = "salary_manager_daily_v2";
+const STORAGE_KEY = "salary_manager_daily_v3";
 const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
@@ -43,6 +44,43 @@ function todayString(): string {
   const m = String(now.getMonth() + 1).padStart(2, "0");
   const d = String(now.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+function buildDateFromBaseAndDay(baseDateStr: string, rawDay: unknown): {
+  date: string;
+  cardDay: string;
+  dayMissing: boolean;
+} {
+  const fallbackDate = baseDateStr || todayString();
+  const [yPart, mPart] = fallbackDate.split("-");
+  const year = yPart || String(new Date().getFullYear());
+  const month = mPart || String(new Date().getMonth() + 1).padStart(2, "0");
+
+  if (typeof rawDay === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rawDay.trim())) {
+    const clean = rawDay.trim();
+    const dOnly = String(Number(clean.split("-")[2] || ""));
+    return { date: clean, cardDay: dOnly, dayMissing: false };
+  }
+
+  const strVal = rawDay == null ? "" : String(rawDay).trim();
+  const digitsMatch = /(\d{1,2})/.exec(strVal);
+  if (digitsMatch) {
+    const dayNum = Number(digitsMatch[1]);
+    if (dayNum >= 1 && dayNum <= 31) {
+      const dd = String(dayNum).padStart(2, "0");
+      return {
+        date: `${year}-${month}-${dd}`,
+        cardDay: String(dayNum),
+        dayMissing: false,
+      };
+    }
+  }
+
+  return {
+    date: fallbackDate,
+    cardDay: "",
+    dayMissing: true,
+  };
 }
 
 function createInitialStaff(): StaffProfile[] {
@@ -66,56 +104,13 @@ function createInitialShifts(firstStaffId: string): ShiftEntry[] {
       id: "vt-row-1",
       staffId: firstStaffId,
       date: d,
+      cardDay: "",
       start: "08:32",
       end: "22:33",
       breakStart: "18:00",
       breakEnd: "19:03",
       breakMinutes: 63,
       printedWorkTime: "12:58",
-    },
-    {
-      id: "vt-row-4",
-      staffId: firstStaffId,
-      date: d,
-      start: "19:23",
-      end: "22:44",
-      breakStart: "",
-      breakEnd: "",
-      breakMinutes: 0,
-      printedWorkTime: "03:21",
-    },
-    {
-      id: "vt-row-6",
-      staffId: firstStaffId,
-      date: d,
-      start: "08:31",
-      end: "22:32",
-      breakStart: "10:30",
-      breakEnd: "11:20",
-      breakMinutes: 50,
-      printedWorkTime: "13:11",
-    },
-    {
-      id: "vt-row-7",
-      staffId: firstStaffId,
-      date: d,
-      start: "08:34",
-      end: "22:40",
-      breakStart: "15:56",
-      breakEnd: "17:05",
-      breakMinutes: 69,
-      printedWorkTime: "12:57",
-    },
-    {
-      id: "vt-row-9",
-      staffId: firstStaffId,
-      date: d,
-      start: "19:19",
-      end: "22:39",
-      breakStart: "",
-      breakEnd: "",
-      breakMinutes: 0,
-      printedWorkTime: "03:20",
     },
   ];
 }
@@ -198,22 +193,25 @@ function calcShiftMinutesAndWage(
   const printedRaw = (entry.printedWorkTime ?? "").trim();
   const parsedPrinted = parseTimeToMinutes(printedRaw);
 
-  let needsReview = false;
-  let reviewReason = "一致";
-
+  const reasons: string[] = [];
+  if (!entry.cardDay || !entry.cardDay.trim()) {
+    reasons.push("左の日にち未確認");
+  }
   if (!printedRaw) {
-    needsReview = true;
-    reviewReason = "5列目印字なし（計算値を優先）";
+    reasons.push("5列目印字なし");
   } else if (parsedPrinted === null) {
-    needsReview = true;
-    reviewReason = "5列目印字が不明（計算値を優先）";
+    reasons.push("5列目印字が不明");
   } else {
     const diff = Math.abs(totalMin - parsedPrinted);
     if (diff > 1) {
-      needsReview = true;
-      reviewReason = `5列目(${formatMinutesAsHHMM(parsedPrinted)})と差異${diff}分（計算値を優先）`;
+      reasons.push(`5列目(${formatMinutesAsHHMM(parsedPrinted)})と差異${diff}分`);
     }
   }
+
+  const needsReview = reasons.length > 0;
+  const reviewReason = needsReview
+    ? `${reasons.join("・")}（計算値を優先）`
+    : "一致";
 
   return {
     baseMin,
@@ -425,10 +423,13 @@ export function App() {
   };
 
   const addShiftRow = (targetStaffId: string, targetDate?: string) => {
+    const resolvedDate = targetDate || todayString();
+    const dNum = String(Number(resolvedDate.split("-")[2] || ""));
     const newRow: ShiftEntry = {
       id: `shift-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       staffId: targetStaffId,
-      date: targetDate || todayString(),
+      date: resolvedDate,
+      cardDay: dNum,
       start: "17:00",
       end: "22:00",
       breakStart: "",
@@ -470,7 +471,7 @@ export function App() {
   const handleOcrRead = async () => {
     if (!imageFile) return;
     setIsLoadingOcr(true);
-    setOcrStatus("タイムカード画像を読み取り中...");
+    setOcrStatus("タイムカード画像と横向き日にちを読み取り中...");
 
     const normalizeName = (raw: string) =>
       raw
@@ -496,6 +497,7 @@ export function App() {
         body: JSON.stringify({
           imageBase64: base64,
           mimeType: imageFile.type || "image/jpeg",
+          baseDate: ocrDate,
         }),
       });
 
@@ -559,7 +561,7 @@ export function App() {
           return newStaff.id;
         };
 
-        const created: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
+        const incomingRows: ShiftEntry[] = rawShifts.map((item: any, idx: number) => {
           const rowStaffName =
             typeof item.staffName === "string"
               ? item.staffName
@@ -570,6 +572,17 @@ export function App() {
               : "";
 
           const resolvedStaffId = resolveStaffForRow(rowStaffName);
+
+          const rawDayCandidate =
+            item.day ??
+            item.dayOfMonth ??
+            item.cardDay ??
+            item.date ??
+            data.day ??
+            data.dayOfMonth ??
+            "";
+
+          const dateInfo = buildDateFromBaseAndDay(ocrDate, rawDayCandidate);
 
           const breakStart =
             typeof item.breakStart === "string"
@@ -594,7 +607,8 @@ export function App() {
           return {
             id: `ocr-${Date.now()}-${idx}`,
             staffId: resolvedStaffId,
-            date: String(item.date || ocrDate || todayString()),
+            date: dateInfo.date,
+            cardDay: dateInfo.cardDay,
             start: String(item.start || ""),
             end: String(item.end || ""),
             breakStart,
@@ -609,18 +623,50 @@ export function App() {
           };
         });
 
+        // 同一スタッフ・同日・同一出勤/退勤の重複行は追加せず更新（未確認だった項目の補完・再確認）
+        let addedCount = 0;
+        let updatedCount = 0;
+        const nextShifts = [...shifts];
+
+        for (const inc of incomingRows) {
+          const matchIdx = nextShifts.findIndex(
+            (ex) =>
+              ex.staffId === inc.staffId &&
+              ex.date === inc.date &&
+              ex.start.trim() === inc.start.trim() &&
+              ex.end.trim() === inc.end.trim()
+          );
+
+          if (matchIdx !== -1) {
+            const existing = nextShifts[matchIdx];
+            nextShifts[matchIdx] = {
+              ...existing,
+              cardDay: inc.cardDay || existing.cardDay,
+              breakStart: inc.breakStart || existing.breakStart,
+              breakEnd: inc.breakEnd || existing.breakEnd,
+              breakMinutes:
+                inc.breakMinutes > 0 ? inc.breakMinutes : existing.breakMinutes,
+              printedWorkTime: inc.printedWorkTime || existing.printedWorkTime,
+            };
+            updatedCount += 1;
+          } else {
+            nextShifts.unshift(inc);
+            addedCount += 1;
+          }
+        }
+
         setStaffList(workingStaff);
-        setShifts((prev) => [...created, ...prev]);
+        setShifts(nextShifts);
 
         const assignedNames = Array.from(
           new Set(
-            created
+            incomingRows
               .map((c) => workingStaff.find((s) => s.id === c.staffId)?.name)
               .filter(Boolean)
           )
         );
         setOcrStatus(
-          `${created.length}件を読み取りました（割当先: ${
+          `読取 ${incomingRows.length}件（新規追加 ${addedCount}件 / 重複更新 ${updatedCount}件・割当: ${
             assignedNames.join("、") || "未指定"
           }）。`
         );
@@ -690,7 +736,11 @@ export function App() {
   };
 
   const dailyOcrShifts = useMemo(() => {
-    return calculatedShifts.filter((r) => r.date === ocrDate);
+    const [yPart, mPart] = (ocrDate || todayString()).split("-");
+    const ymPrefix = `${yPart}-${mPart}-`;
+    return calculatedShifts.filter(
+      (r) => r.date === ocrDate || r.date.startsWith(ymPrefix)
+    );
   }, [calculatedShifts, ocrDate]);
 
   const selectedStaffShifts = useMemo(() => {
@@ -779,7 +829,7 @@ export function App() {
         <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-sm text-emerald-950">
           <div>
             <span className="font-semibold">計算ルール：</span>
-            1(出勤)〜4(退勤) − (2:休憩入〜3:休憩出 / 休憩分) を優先 ／ 5列目(印字)と照合し未確認・差異は薄い赤色表示
+            左の横向き日にち＋1(出勤)〜4(退勤) − (2:休憩入〜3:休憩出 / 休憩分) ／ 重複は更新し、未確認・差異は薄い赤色表示
           </div>
           <div className="font-bold text-emerald-800">
             全スタッフ手取り合計：¥{grandTotals.netWage.toLocaleString()}
@@ -795,7 +845,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    1:出勤、2:休憩入、3:休憩出、4:退勤、5列目印字を確認・修正できます。
+                    時間の左にある横向き日にちを抽出し、同日・同一打刻の重複は自動で更新します。
                   </p>
                 </div>
                 <button
@@ -809,7 +859,7 @@ export function App() {
 
               <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end bg-slate-50/80 border border-slate-200/80 rounded-xl p-4">
                 <label className="block text-xs font-semibold text-slate-600">
-                  処理対象日
+                  基準年・月（日にちと結合）
                   <input
                     type="date"
                     value={ocrDate}
@@ -819,7 +869,7 @@ export function App() {
                 </label>
 
                 <label className="block text-xs font-semibold text-slate-600">
-                  反映先スタッフ
+                  反映先スタッフ（氏名不明時）
                   <select
                     value={ocrDefaultStaffId}
                     onChange={(e) => setOcrDefaultStaffId(e.target.value)}
@@ -864,10 +914,10 @@ export function App() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    {ocrDate} の読み取り・照合データ（{dailyOcrShifts.length}件）
+                    {ocrDate.slice(0, 7)} の読み取り・照合データ（{dailyOcrShifts.length}件）
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    2:休憩入と3:休憩出の両方を入力すると休憩(分)が自動計算されます。
+                    横向き日にち・5列目照合が未確認または差異がある行は薄い赤色で表示されます。
                   </p>
                 </div>
                 <button
@@ -883,24 +933,26 @@ export function App() {
                 <table className="w-full text-sm border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                      <th className="py-3 px-2.5 rounded-tl-lg">スタッフ</th>
-                      <th className="py-3 px-2.5">1:出勤</th>
-                      <th className="py-3 px-2.5">2:休憩入</th>
-                      <th className="py-3 px-2.5">3:休憩出</th>
-                      <th className="py-3 px-2.5">4:退勤</th>
-                      <th className="py-3 px-2.5">休憩(分)</th>
-                      <th className="py-3 px-2.5">計算時間(優先)</th>
-                      <th className="py-3 px-2.5">5列目印字</th>
-                      <th className="py-3 px-2.5">照合状態</th>
-                      <th className="py-3 px-2.5 text-right">日給</th>
-                      <th className="py-3 px-2.5 rounded-tr-lg text-right">操作</th>
+                      <th className="py-3 px-2 rounded-tl-lg">日にち(日)</th>
+                      <th className="py-3 px-2">日付</th>
+                      <th className="py-3 px-2">スタッフ</th>
+                      <th className="py-3 px-2">1:出勤</th>
+                      <th className="py-3 px-2">2:休憩入</th>
+                      <th className="py-3 px-2">3:休憩出</th>
+                      <th className="py-3 px-2">4:退勤</th>
+                      <th className="py-3 px-2">休憩(分)</th>
+                      <th className="py-3 px-2">計算時間</th>
+                      <th className="py-3 px-2">5列目</th>
+                      <th className="py-3 px-2">照合状態</th>
+                      <th className="py-3 px-2 text-right">日給</th>
+                      <th className="py-3 px-2 rounded-tr-lg text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {dailyOcrShifts.length === 0 ? (
                       <tr>
-                        <td colSpan={11} className="py-8 text-center text-slate-400 text-sm">
-                          {ocrDate} のデータはまだありません。
+                        <td colSpan={13} className="py-8 text-center text-slate-400 text-sm">
+                          対象月のデータはまだありません。
                         </td>
                       </tr>
                     ) : (
@@ -913,7 +965,46 @@ export function App() {
                               : "hover:bg-slate-50/60"
                           }
                         >
-                          <td className="py-2.5 px-2.5">
+                          <td className="py-2.5 px-2">
+                            <input
+                              type="text"
+                              value={r.cardDay ?? ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const digits = /(\d{1,2})/.exec(val);
+                                const [yPart, mPart] = r.date.split("-");
+                                const nextDate =
+                                  digits && Number(digits[1]) >= 1 && Number(digits[1]) <= 31
+                                    ? `${yPart}-${mPart}-${String(Number(digits[1])).padStart(
+                                        2,
+                                        "0"
+                                      )}`
+                                    : r.date;
+                                updateShiftRow(r.id, {
+                                  cardDay: val,
+                                  date: nextDate,
+                                });
+                              }}
+                              placeholder="日"
+                              className="border border-slate-300 rounded-lg px-1.5 py-1.5 w-12 text-center text-xs font-bold bg-white"
+                            />
+                          </td>
+                          <td className="py-2.5 px-2">
+                            <input
+                              type="date"
+                              value={r.date}
+                              onChange={(e) => {
+                                const nextDate = e.target.value;
+                                const dVal = String(Number(nextDate.split("-")[2] || ""));
+                                updateShiftRow(r.id, {
+                                  date: nextDate,
+                                  cardDay: dVal,
+                                });
+                              }}
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2.5 px-2">
                             <select
                               value={r.staffId}
                               onChange={(e) =>
@@ -928,7 +1019,7 @@ export function App() {
                               ))}
                             </select>
                           </td>
-                          <td className="py-2.5 px-2.5">
+                          <td className="py-2.5 px-2">
                             <input
                               type="text"
                               value={r.start}
@@ -936,10 +1027,10 @@ export function App() {
                                 updateShiftRow(r.id, { start: e.target.value })
                               }
                               placeholder="08:32"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-2.5">
+                          <td className="py-2.5 px-2">
                             <input
                               type="text"
                               value={r.breakStart ?? ""}
@@ -947,10 +1038,10 @@ export function App() {
                                 updateShiftRow(r.id, { breakStart: e.target.value })
                               }
                               placeholder="--:--"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-2.5">
+                          <td className="py-2.5 px-2">
                             <input
                               type="text"
                               value={r.breakEnd ?? ""}
@@ -958,10 +1049,10 @@ export function App() {
                                 updateShiftRow(r.id, { breakEnd: e.target.value })
                               }
                               placeholder="--:--"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-2.5">
+                          <td className="py-2.5 px-2">
                             <input
                               type="text"
                               value={r.end}
@@ -969,10 +1060,10 @@ export function App() {
                                 updateShiftRow(r.id, { end: e.target.value })
                               }
                               placeholder="22:33"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-2.5">
+                          <td className="py-2.5 px-2">
                             <input
                               type="number"
                               min={0}
@@ -984,16 +1075,13 @@ export function App() {
                                   breakMinutes: Number(e.target.value) || 0,
                                 })
                               }
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-16 text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-14 text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-2.5 text-xs font-bold text-slate-900 whitespace-nowrap">
-                            {r.calc.computedHHMM}{" "}
-                            <span className="font-normal text-slate-500">
-                              ({r.calc.totalMin}分)
-                            </span>
+                          <td className="py-2.5 px-2 text-xs font-bold text-slate-900 whitespace-nowrap">
+                            {r.calc.computedHHMM}
                           </td>
-                          <td className="py-2.5 px-2.5">
+                          <td className="py-2.5 px-2">
                             <input
                               type="text"
                               value={r.printedWorkTime ?? ""}
@@ -1003,10 +1091,10 @@ export function App() {
                                 })
                               }
                               placeholder="12:58"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-2.5 text-xs">
+                          <td className="py-2.5 px-2 text-xs">
                             {r.calc.needsReview ? (
                               <span className="inline-block px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
                                 {r.calc.reviewReason}
@@ -1017,21 +1105,21 @@ export function App() {
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-2.5 text-right font-bold text-slate-900 whitespace-nowrap">
+                          <td className="py-2.5 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
                             ¥{r.calc.wage.toLocaleString()}
                           </td>
-                          <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                          <td className="py-2.5 px-2 text-right whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => openStaffSettings(r.staffId)}
-                              className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-emerald-700 hover:bg-emerald-50 mr-1.5"
+                              className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-emerald-700 hover:bg-emerald-50 mr-1"
                             >
-                              個別設定
+                              個別
                             </button>
                             <button
                               type="button"
                               onClick={() => removeShiftRow(r.id)}
-                              className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
+                              className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
                             >
                               削除
                             </button>
@@ -1083,7 +1171,7 @@ export function App() {
                 <div>
                   <h1 className="text-lg font-bold text-slate-900">全スタッフ集計一覧</h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    照合で要確認の行があるスタッフは薄い赤色で表示されます。
+                    要確認の行があるスタッフは薄い赤色で表示されます。
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -1370,21 +1458,22 @@ export function App() {
                   <table className="w-full text-sm border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                        <th className="py-2.5 px-2.5 rounded-tl-lg">日付</th>
-                        <th className="py-2.5 px-2.5">1:出勤</th>
-                        <th className="py-2.5 px-2.5">2:休憩入</th>
-                        <th className="py-2.5 px-2.5">3:休憩出</th>
-                        <th className="py-2.5 px-2.5">4:退勤</th>
-                        <th className="py-2.5 px-2.5">休憩(分)</th>
-                        <th className="py-2.5 px-2.5">計算時間 / 5列目</th>
-                        <th className="py-2.5 px-2.5 text-right">日給</th>
-                        <th className="py-2.5 px-2.5 rounded-tr-lg text-right">操作</th>
+                        <th className="py-2.5 px-2 rounded-tl-lg">日</th>
+                        <th className="py-2.5 px-2">日付</th>
+                        <th className="py-2.5 px-2">1:出勤</th>
+                        <th className="py-2.5 px-2">2:休憩入</th>
+                        <th className="py-2.5 px-2">3:休憩出</th>
+                        <th className="py-2.5 px-2">4:退勤</th>
+                        <th className="py-2.5 px-2">休憩(分)</th>
+                        <th className="py-2.5 px-2">計算 / 5列目</th>
+                        <th className="py-2.5 px-2 text-right">日給</th>
+                        <th className="py-2.5 px-2 rounded-tr-lg text-right">操作</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {selectedStaffShifts.length === 0 ? (
                         <tr>
-                          <td colSpan={9} className="py-6 text-center text-slate-400 text-xs">
+                          <td colSpan={10} className="py-6 text-center text-slate-400 text-xs">
                             このスタッフの勤務データはまだありません。
                           </td>
                         </tr>
@@ -1394,7 +1483,10 @@ export function App() {
                             key={r.id}
                             className={r.calc.needsReview ? "bg-red-50/80" : ""}
                           >
-                            <td className="py-2 px-2.5">
+                            <td className="py-2 px-2 text-center font-bold text-xs">
+                              {r.cardDay || "--"}
+                            </td>
+                            <td className="py-2 px-2">
                               <input
                                 type="date"
                                 value={r.date}
@@ -1404,17 +1496,17 @@ export function App() {
                                 className="border border-slate-300 rounded-lg px-2 py-1 text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2.5">
+                            <td className="py-2 px-2">
                               <input
                                 type="text"
                                 value={r.start}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2.5">
+                            <td className="py-2 px-2">
                               <input
                                 type="text"
                                 value={r.breakStart ?? ""}
@@ -1422,10 +1514,10 @@ export function App() {
                                   updateShiftRow(r.id, { breakStart: e.target.value })
                                 }
                                 placeholder="--:--"
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2.5">
+                            <td className="py-2 px-2">
                               <input
                                 type="text"
                                 value={r.breakEnd ?? ""}
@@ -1433,20 +1525,20 @@ export function App() {
                                   updateShiftRow(r.id, { breakEnd: e.target.value })
                                 }
                                 placeholder="--:--"
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2.5">
+                            <td className="py-2 px-2">
                               <input
                                 type="text"
                                 value={r.end}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2.5">
+                            <td className="py-2 px-2">
                               <input
                                 type="number"
                                 min={0}
@@ -1458,10 +1550,10 @@ export function App() {
                                     breakMinutes: Number(e.target.value) || 0,
                                   })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-16 text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-14 text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2.5 text-xs whitespace-nowrap">
+                            <td className="py-2 px-2 text-xs whitespace-nowrap">
                               <span className="font-bold text-slate-900">
                                 {r.calc.computedHHMM}
                               </span>{" "}
@@ -1475,13 +1567,13 @@ export function App() {
                                   })
                                 }
                                 placeholder="5列目"
-                                className="border border-slate-300 rounded px-1.5 py-0.5 w-16 text-xs bg-white"
+                                className="border border-slate-300 rounded px-1.5 py-0.5 w-14 text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-2.5 text-right font-bold text-slate-900 whitespace-nowrap">
+                            <td className="py-2 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
                               ¥{r.calc.wage.toLocaleString()}
                             </td>
-                            <td className="py-2 px-2.5 text-right">
+                            <td className="py-2 px-2 text-right">
                               <button
                                 type="button"
                                 onClick={() => removeShiftRow(r.id)}
@@ -1502,7 +1594,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：計算時間を優先し、未確認・差異行は薄い赤色で表示します。</span>
+          <span>毎日処理用：横向き日にち＋重複更新＋計算時間優先で自動保存します。</span>
           <button
             type="button"
             onClick={resetAllData}
