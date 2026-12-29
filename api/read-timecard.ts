@@ -60,36 +60,48 @@ export default async function handler(req: any, res: any) {
 }
 `;
 
-    const response = await fetch(
-`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${apiKey}`      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: prompt },
-                {
-                  inline_data: {
-                    mime_type: mimeType || 'image/jpeg',
-                    data: imageBase64,
-                  },
-                },
-              ],
-            },
-          ],
-          generationConfig: {
-            response_mime_type: 'application/json',
-          },
-        }),
-      }
-    );
+// 優先順位の高い順に試す（混雑していたら自動で次のモデルへ）
+    const models = ['gemini-3.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'];
+    let data: any = null;
+    let lastError = '';
 
-    const data = await response.json();
-    if (!response.ok) {
-      return res.status(500).json({ error: data.error?.message || 'Gemini APIエラー' });
+    for (const model of models) {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: prompt },
+                  {
+                    inline_data: {
+                      mime_type: mimeType || 'image/jpeg',
+                      data: imageBase64,
+                    },
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              response_mime_type: 'application/json',
+            },
+          }),
+        }
+      );
+
+      data = await response.json();
+      if (response.ok) {
+        break; // 成功したらループを抜ける
+      }
+      lastError = data.error?.message || 'Gemini APIエラー';
     }
 
+    if (!data?.candidates) {
+      return res.status(500).json({ error: lastError || '全モデルで混雑エラーが発生しました' });
+    }
     const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     const cleaned = rawText.replace(/```json|```/g, '').trim();
     const parsed = JSON.parse(cleaned);
