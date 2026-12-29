@@ -52,14 +52,43 @@ const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
 
+/**
+ * 全角英数・記号（数字・ピリオド・コロン・ハイフン等）を半角へ変換する共通関数
+ */
+function toHalfWidthAscii(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(/[０-９Ａ-Ｚａ-ｚ]/g, (ch) =>
+      String.fromCharCode(ch.charCodeAt(0) - 0xfee0)
+    )
+    .replace(/[：；]/g, ":")
+    .replace(/[．。]/g, ".")
+    .replace(/[ー－−―]/g, "-");
+}
+
+/**
+ * 数値専用（整数）：全角数字を半角にして数字以外を除去
+ */
+function normalizeIntegerInput(raw: string): string {
+  return toHalfWidthAscii(raw).replace(/\D/g, "");
+}
+
+/**
+ * 数値専用（小数可）：全角数字・ピリオドを半角にして数字と小数点のみ残す
+ */
+function normalizeDecimalInput(raw: string): string {
+  const half = toHalfWidthAscii(raw).replace(/[^\d.]/g, "");
+  const parts = half.split(".");
+  if (parts.length <= 2) return half;
+  return `${parts[0]}.${parts.slice(1).join("")}`;
+}
+
+/**
+ * 全角数字・全角コロンを半角にし、"1018" や "１０：１８" や "930" を "10:18" / "09:30" に整形する
+ */
 function normalizeTimeInput(raw: string): string {
   if (!raw) return "";
-  const half = raw
-    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-    .replace(/[：；]/g, ":")
-    .replace(/\s+/g, "")
-    .trim();
-
+  const half = toHalfWidthAscii(raw).replace(/\s+/g, "").trim();
   if (!half) return "";
 
   const colonMatch = /^(\d{1,2}):(\d{1,2})$/.exec(half);
@@ -99,7 +128,7 @@ function todayString(): string {
 }
 
 function getDayNumber(dateStr: string, cardDay?: string): number | null {
-  const cardDigits = /^(\d{1,2})$/.exec((cardDay ?? "").trim());
+  const cardDigits = /^(\d{1,2})$/.exec(normalizeIntegerInput(cardDay ?? ""));
   if (cardDigits) {
     const n = Number(cardDigits[1]);
     if (n >= 1 && n <= 31) return n;
@@ -165,7 +194,7 @@ function resolveDayForCardHalf(
     }
   }
 
-  const strVal = rawDay == null ? "" : String(rawDay).trim();
+  const strVal = rawDay == null ? "" : toHalfWidthAscii(String(rawDay)).trim();
   const match = /(\d{1,2})/.exec(strVal);
   if (match) {
     let dayNum = Number(match[1]);
@@ -450,7 +479,6 @@ export function App() {
     initial.ocrDefaultStaffId
   );
 
-  // 貯金入力フォーム用ステート
   const [depositInput, setDepositInput] = useState<string>("");
   const [withdrawInput, setWithdrawInput] = useState<string>("");
   const [savingsMemo, setSavingsMemo] = useState<string>("");
@@ -644,11 +672,12 @@ export function App() {
 
   const filteredStaffSummaries = useMemo(() => {
     const q = staffFilter.trim().toLowerCase();
+    const qHalf = toHalfWidthAscii(q);
     if (!q) return staffSummaries;
     return staffSummaries.filter(
       (item) =>
         item.staff.name.toLowerCase().includes(q) ||
-        item.staff.code.toLowerCase().includes(q)
+        toHalfWidthAscii(item.staff.code).toLowerCase().includes(qHalf)
     );
   }, [staffSummaries, staffFilter]);
 
@@ -683,7 +712,9 @@ export function App() {
   };
 
   const addSavingsLog = (type: "deposit" | "withdraw") => {
-    const raw = type === "deposit" ? depositInput : withdrawInput;
+    const raw = normalizeIntegerInput(
+      type === "deposit" ? depositInput : withdrawInput
+    );
     const amount = Math.floor(Number(raw) || 0);
     if (amount <= 0) return;
 
@@ -1420,7 +1451,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    時間は「1018」「１０：１８」など全角・コロンなしで入力しても自動で半角の「10:18」に整います。
+                    数字・時間は全角でも半角に自動変換されます。名前・メモは全角・半角どちらでも入力できます。
                   </p>
                 </div>
                 <button
@@ -1597,9 +1628,10 @@ export function App() {
                             <td className="py-2.5 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.cardDay ?? ""}
                                 onChange={(e) => {
-                                  const val = e.target.value;
+                                  const val = normalizeIntegerInput(e.target.value);
                                   const digits = /(\d{1,2})/.exec(val);
                                   const [yPart, mPart] = r.date.split("-");
                                   const nextDate =
@@ -1667,6 +1699,7 @@ export function App() {
                             <td className="py-2.5 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.start}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
@@ -1682,6 +1715,7 @@ export function App() {
                             <td className="py-2.5 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.breakStart ?? ""}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, {
@@ -1703,6 +1737,7 @@ export function App() {
                             <td className="py-2.5 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.breakEnd ?? ""}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, {
@@ -1724,6 +1759,7 @@ export function App() {
                             <td className="py-2.5 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.end}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
@@ -1738,16 +1774,17 @@ export function App() {
                             </td>
                             <td className="py-2.5 px-2">
                               <input
-                                type="number"
-                                min={0}
-                                value={r.calc.effectiveBreakMin}
-                                onChange={(e) =>
+                                type="text"
+                                inputMode="numeric"
+                                value={String(r.calc.effectiveBreakMin)}
+                                onChange={(e) => {
+                                  const cleaned = normalizeIntegerInput(e.target.value);
                                   updateShiftRow(r.id, {
                                     breakStart: "",
                                     breakEnd: "",
-                                    breakMinutes: Number(e.target.value) || 0,
-                                  })
-                                }
+                                    breakMinutes: cleaned === "" ? 0 : Number(cleaned),
+                                  });
+                                }}
                                 className="border border-slate-300 rounded-lg px-2 py-1.5 w-14 text-xs bg-white"
                               />
                             </td>
@@ -1757,6 +1794,7 @@ export function App() {
                             <td className="py-2.5 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.printedWorkTime ?? ""}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, {
@@ -1829,7 +1867,7 @@ export function App() {
                     全スタッフ集計一覧（{periodBadgeLabel}）
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    15日締めの前半・後半を切り替えてCSV出力できます。
+                    15日締めの前半・後半を切り替えてCSV出力できます。検索は全角・半角どちらも使えます。
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -2062,7 +2100,7 @@ export function App() {
                       {selectedStaff.name}（{selectedStaff.code}）の設定
                     </h1>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      氏名・税率・控除額・個別時給・往復交通費を設定できます。
+                      数字は全角でも半角に自動変換されます。氏名は全角・半角どちらも使えます。
                     </p>
                   </div>
                   <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -2078,7 +2116,9 @@ export function App() {
                       type="text"
                       value={selectedStaff.code}
                       onChange={(e) =>
-                        updateStaff(selectedStaff.id, { code: e.target.value })
+                        updateStaff(selectedStaff.id, {
+                          code: toHalfWidthAscii(e.target.value),
+                        })
                       }
                       className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
@@ -2099,15 +2139,15 @@ export function App() {
                   <label className="block text-xs font-semibold text-slate-600">
                     源泉徴収税率（%）
                     <input
-                      type="number"
-                      step="0.01"
-                      min={0}
-                      value={selectedStaff.taxRate}
-                      onChange={(e) =>
+                      type="text"
+                      inputMode="decimal"
+                      value={String(selectedStaff.taxRate)}
+                      onChange={(e) => {
+                        const cleaned = normalizeDecimalInput(e.target.value);
                         updateStaff(selectedStaff.id, {
-                          taxRate: Number(e.target.value) || 0,
-                        })
-                      }
+                          taxRate: cleaned === "" ? 0 : Number(cleaned),
+                        });
+                      }}
                       className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
@@ -2115,14 +2155,15 @@ export function App() {
                   <label className="block text-xs font-semibold text-slate-600">
                     その他控除額（円）
                     <input
-                      type="number"
-                      min={0}
-                      value={selectedStaff.otherDeduction}
-                      onChange={(e) =>
+                      type="text"
+                      inputMode="numeric"
+                      value={String(selectedStaff.otherDeduction)}
+                      onChange={(e) => {
+                        const cleaned = normalizeIntegerInput(e.target.value);
                         updateStaff(selectedStaff.id, {
-                          otherDeduction: Number(e.target.value) || 0,
-                        })
-                      }
+                          otherDeduction: cleaned === "" ? 0 : Number(cleaned),
+                        });
+                      }}
                       className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </label>
@@ -2130,14 +2171,19 @@ export function App() {
                   <label className="block text-xs font-semibold text-slate-600">
                     通常時給（円/時・任意）
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="numeric"
                       placeholder={String(DEFAULT_BASE_WAGE)}
-                      value={selectedStaff.customBaseWage ?? ""}
+                      value={
+                        selectedStaff.customBaseWage !== undefined
+                          ? String(selectedStaff.customBaseWage)
+                          : ""
+                      }
                       onChange={(e) => {
-                        const val = e.target.value;
+                        const cleaned = normalizeIntegerInput(e.target.value);
                         updateStaff(selectedStaff.id, {
-                          customBaseWage: val === "" ? undefined : Number(val),
+                          customBaseWage:
+                            cleaned === "" ? undefined : Number(cleaned),
                         });
                       }}
                       className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
@@ -2147,14 +2193,19 @@ export function App() {
                   <label className="block text-xs font-semibold text-slate-600">
                     20:30以降時給（円/時・任意）
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="numeric"
                       placeholder={String(DEFAULT_LATE_WAGE)}
-                      value={selectedStaff.customLateWage ?? ""}
+                      value={
+                        selectedStaff.customLateWage !== undefined
+                          ? String(selectedStaff.customLateWage)
+                          : ""
+                      }
                       onChange={(e) => {
-                        const val = e.target.value;
+                        const cleaned = normalizeIntegerInput(e.target.value);
                         updateStaff(selectedStaff.id, {
-                          customLateWage: val === "" ? undefined : Number(val),
+                          customLateWage:
+                            cleaned === "" ? undefined : Number(cleaned),
                         });
                       }}
                       className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
@@ -2164,14 +2215,18 @@ export function App() {
                   <label className="block text-xs font-semibold text-slate-600 md:col-span-3">
                     交通費（往復1回分・円）※出勤回数に自動で掛け算されます
                     <input
-                      type="number"
-                      min={0}
+                      type="text"
+                      inputMode="numeric"
                       placeholder="例: 800"
-                      value={selectedStaff.transportPerTrip ?? ""}
+                      value={
+                        selectedStaff.transportPerTrip
+                          ? String(selectedStaff.transportPerTrip)
+                          : ""
+                      }
                       onChange={(e) => {
-                        const val = e.target.value;
+                        const cleaned = normalizeIntegerInput(e.target.value);
                         updateStaff(selectedStaff.id, {
-                          transportPerTrip: val === "" ? 0 : Math.max(0, Number(val)),
+                          transportPerTrip: cleaned === "" ? 0 : Number(cleaned),
                         });
                       }}
                       className="mt-1.5 block w-full sm:w-64 border border-slate-300 rounded-lg px-3 py-2 text-sm"
@@ -2191,7 +2246,7 @@ export function App() {
                       ）
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      貯めた額・おろした額を入力して記録できます。残高は自動で貯まっていきます。
+                      金額は全角でも半角に自動変換されます。メモは全角・半角どちらでも入力できます。
                     </p>
                   </div>
                 </div>
@@ -2201,11 +2256,13 @@ export function App() {
                     貯金する額（円）
                     <div className="flex gap-1.5 mt-1.5">
                       <input
-                        type="number"
-                        min={0}
+                        type="text"
+                        inputMode="numeric"
                         placeholder="例: 10000"
                         value={depositInput}
-                        onChange={(e) => setDepositInput(e.target.value)}
+                        onChange={(e) =>
+                          setDepositInput(normalizeIntegerInput(e.target.value))
+                        }
                         className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
                       />
                       <button
@@ -2222,11 +2279,13 @@ export function App() {
                     おろした額（円）
                     <div className="flex gap-1.5 mt-1.5">
                       <input
-                        type="number"
-                        min={0}
+                        type="text"
+                        inputMode="numeric"
                         placeholder="例: 5000"
                         value={withdrawInput}
-                        onChange={(e) => setWithdrawInput(e.target.value)}
+                        onChange={(e) =>
+                          setWithdrawInput(normalizeIntegerInput(e.target.value))
+                        }
                         className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
                       />
                       <button
@@ -2376,6 +2435,7 @@ export function App() {
                             <td className="py-2 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.start}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
@@ -2390,6 +2450,7 @@ export function App() {
                             <td className="py-2 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.breakStart ?? ""}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, {
@@ -2411,6 +2472,7 @@ export function App() {
                             <td className="py-2 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.breakEnd ?? ""}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, {
@@ -2432,6 +2494,7 @@ export function App() {
                             <td className="py-2 px-2">
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.end}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
@@ -2445,16 +2508,17 @@ export function App() {
                             </td>
                             <td className="py-2 px-2">
                               <input
-                                type="number"
-                                min={0}
-                                value={r.calc.effectiveBreakMin}
-                                onChange={(e) =>
+                                type="text"
+                                inputMode="numeric"
+                                value={String(r.calc.effectiveBreakMin)}
+                                onChange={(e) => {
+                                  const cleaned = normalizeIntegerInput(e.target.value);
                                   updateShiftRow(r.id, {
                                     breakStart: "",
                                     breakEnd: "",
-                                    breakMinutes: Number(e.target.value) || 0,
-                                  })
-                                }
+                                    breakMinutes: cleaned === "" ? 0 : Number(cleaned),
+                                  });
+                                }}
                                 className="border border-slate-300 rounded-lg px-2 py-1 w-14 text-xs bg-white"
                               />
                             </td>
@@ -2465,6 +2529,7 @@ export function App() {
                               /{" "}
                               <input
                                 type="text"
+                                inputMode="numeric"
                                 value={r.printedWorkTime ?? ""}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, {
@@ -2510,7 +2575,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め・交通費・貯金管理対応。</span>
+          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め・交通費・貯金管理・全角半角自動変換対応。</span>
           <button
             type="button"
             onClick={resetAllData}
