@@ -47,7 +47,6 @@ const LATE_START_MIN = 20 * 60 + 30;
  */
 function normalizeTimeInput(raw: string): string {
   if (!raw) return "";
-  // 全角英数・コロンを半角へ変換
   const half = raw
     .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
     .replace(/[：；]/g, ":")
@@ -56,7 +55,6 @@ function normalizeTimeInput(raw: string): string {
 
   if (!half) return "";
 
-  // すでに HH:MM または H:MM 形式の場合
   const colonMatch = /^(\d{1,2}):(\d{1,2})$/.exec(half);
   if (colonMatch) {
     const h = Number(colonMatch[1]);
@@ -67,7 +65,6 @@ function normalizeTimeInput(raw: string): string {
     return half;
   }
 
-  // 数字だけの場合（例: 1018 -> 10:18, 930 -> 09:30）
   const digitsOnly = half.replace(/\D/g, "");
   if (digitsOnly.length === 4) {
     const h = Number(digitsOnly.slice(0, 2));
@@ -440,19 +437,58 @@ export function App() {
   const [staffFilter, setStaffFilter] = useState<string>("");
   const [dateFilter, setDateFilter] = useState<string>("");
 
+  // 保存容量チェック付き自動保存（4MBを超えそうになったら一番古い日付から自動削除）
   useEffect(() => {
-    try {
-      const payload: PersistedState = {
-        staffList,
-        shifts,
-        selectedStaffId,
-        ocrDate,
-        ocrDefaultStaffId,
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // ストレージ容量超過時は無視
-    }
+    const MAX_STORAGE_BYTES = 4 * 1024 * 1024; // 安全上限：4MB
+
+    const saveWithAutoPrune = () => {
+      let safeShifts = [...shifts];
+
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const payload: PersistedState = {
+          staffList,
+          shifts: safeShifts,
+          selectedStaffId,
+          ocrDate,
+          ocrDefaultStaffId,
+        };
+        const json = JSON.stringify(payload);
+        const bytes = new Blob([json]).size;
+
+        if (bytes <= MAX_STORAGE_BYTES) {
+          try {
+            localStorage.setItem(STORAGE_KEY, json);
+            if (safeShifts.length < shifts.length) {
+              setShifts(safeShifts);
+              setOcrStatus(
+                `保存容量の上限に近づいたため、古いデータ ${
+                  shifts.length - safeShifts.length
+                }件 を自動削除しました。`
+              );
+            }
+            return;
+          } catch {
+            // ブラウザ制限に達した場合はさらに古いデータを削除して再試行
+          }
+        }
+
+        if (safeShifts.length === 0) return;
+
+        const sortedOldestFirst = [...safeShifts].sort((a, b) =>
+          a.date.localeCompare(b.date)
+        );
+        const removeCount = Math.min(
+          sortedOldestFirst.length,
+          Math.max(50, Math.floor(sortedOldestFirst.length * 0.1))
+        );
+        const removeIds = new Set(
+          sortedOldestFirst.slice(0, removeCount).map((r) => r.id)
+        );
+        safeShifts = safeShifts.filter((r) => !removeIds.has(r.id));
+      }
+    };
+
+    saveWithAutoPrune();
   }, [staffList, shifts, selectedStaffId, ocrDate, ocrDefaultStaffId]);
 
   const targetMonthPrefix = useMemo(() => {
@@ -1004,7 +1040,6 @@ export function App() {
         const d = a.date.localeCompare(b.date);
         return d !== 0 ? d : codeA.localeCompare(codeB);
       }
-      // date-asc（デフォルト）：日付順 → スタッフ番号順
       const d = a.date.localeCompare(b.date);
       return d !== 0 ? d : codeA.localeCompare(codeB);
     });
@@ -1177,6 +1212,18 @@ export function App() {
         <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-sm text-emerald-950">
           <div className="flex flex-wrap items-center gap-3">
             <span className="font-bold">15日締め集計：{periodBadgeLabel}</span>
+            <input
+              type="month"
+              value={ocrDate.slice(0, 7)}
+              onChange={(e) => {
+                const ym = e.target.value;
+                if (ym) {
+                  setDateFilter("");
+                  setOcrDate(`${ym}-01`);
+                }
+              }}
+              className="border border-emerald-300 bg-white rounded-lg px-2.5 py-1 text-xs font-bold text-emerald-900 focus:outline-none focus:border-emerald-600"
+            />
             {renderPeriodTabs()}
           </div>
           <div className="font-bold text-emerald-800">
@@ -2188,7 +2235,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め集計対応。</span>
+          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め集計・容量自動整理対応。</span>
           <button
             type="button"
             onClick={resetAllData}
