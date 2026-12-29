@@ -9,7 +9,7 @@ type ShiftEntry = {
   breakStart?: string;
   breakEnd?: string;
   breakMinutes: number;
-  printedWorkTime?: string; // 5列目の印字時間 (例: "12:58")
+  printedWorkTime?: string;
 };
 
 type StaffProfile = {
@@ -195,7 +195,6 @@ function calcShiftMinutesAndWage(
   const computedHHMM = formatMinutesAsHHMM(totalMin);
   const wage = Math.round((baseMin * baseWage + lateMin * lateWage) / 60);
 
-  // 5列目（印字勤務時間）との照合：計算値を優先し、確認できない・ズレる場合は要確認フラグを立てる
   const printedRaw = (entry.printedWorkTime ?? "").trim();
   const parsedPrinted = parseTimeToMinutes(printedRaw);
 
@@ -468,7 +467,7 @@ export function App() {
     setActivePage("staff-settings");
   };
 
-const handleOcrRead = async () => {
+  const handleOcrRead = async () => {
     if (!imageFile) return;
     setIsLoadingOcr(true);
     setOcrStatus("タイムカード画像を読み取り中...");
@@ -499,58 +498,27 @@ const handleOcrRead = async () => {
       }
 
       if (Array.isArray(data.shifts) && data.shifts.length > 0) {
-        // 名前の比較用にスペース（全角・半角）を除去する関数
-        const normalizeName = (s?: string) => (s || "").replace(/[\s ]+/g, "").trim();
-
-        const rawCardName =
-          typeof data.name === "string" && data.name.trim()
-            ? data.name.trim()
-            : typeof data.shifts[0]?.staffName === "string"
-            ? data.shifts[0].staffName.trim()
-            : "";
-
-        let matchedStaff = rawCardName
-          ? staffList.find(
-              (s) => normalizeName(s.name) === normalizeName(rawCardName)
-            )
-          : undefined;
-
-        let autoRegisteredMessage = "";
-
-        // 一致するスタッフが一覧にいたらプルダウンも自動で切り替える
-        if (matchedStaff) {
-          setOcrDefaultStaffId(matchedStaff.id);
-        } else if (rawCardName) {
-          // 読み取れたのに未登録なら、新しいスタッフとして自動追加するか空枠を使う
-          const nextNum = staffList.length + 1;
-          const code = String(nextNum).padStart(3, "0");
-          const newStaff: StaffProfile = {
-            id: `staff-${Date.now()}`,
-            code,
-            name: rawCardName,
-            taxRate: 10.21,
-            otherDeduction: 0,
-          };
-          setStaffList((prev) => [...prev, newStaff]);
-          setOcrDefaultStaffId(newStaff.id);
-          matchedStaff = newStaff;
-          autoRegisteredMessage = `（未登録の「${rawCardName}」さんをスタッフ${code}として自動追加しました）`;
-        }
-
         const created: ShiftEntry[] = data.shifts.map((item: any, idx: number) => {
-          const itemStaffName =
-            typeof item.staffName === "string" ? item.staffName.trim() : "";
-          const rowMatchedStaff = itemStaffName
-            ? staffList.find(
-                (s) => normalizeName(s.name) === normalizeName(itemStaffName)
-              ) || matchedStaff
-            : matchedStaff;
+          const matchedStaff =
+            typeof item.staffName === "string" && item.staffName.trim()
+              ? staffList.find((s) => s.name.trim() === item.staffName.trim())
+              : undefined;
 
-          const breakStart = typeof item.breakStart === "string" ? item.breakStart : "";
-          const breakEnd = typeof item.breakEnd === "string" ? item.breakEnd : "";
+          const breakStart =
+            typeof item.breakStart === "string"
+              ? item.breakStart
+              : typeof item.break_start === "string"
+              ? item.break_start
+              : "";
+          const breakEnd =
+            typeof item.breakEnd === "string"
+              ? item.breakEnd
+              : typeof item.break_end === "string"
+              ? item.break_end
+              : "";
           const bsMin = parseTimeToMinutes(breakStart);
           const beMin = parseTimeToMinutes(breakEnd);
-          let computedBreak = Number(item.breakMinutes ?? 0);
+          let computedBreak = Number(item.breakMinutes ?? item.break_minutes ?? 0);
           if (bsMin !== null && beMin !== null) {
             const eMin = beMin < bsMin ? beMin + 24 * 60 : beMin;
             computedBreak = Math.max(0, eMin - bsMin);
@@ -558,7 +526,7 @@ const handleOcrRead = async () => {
 
           return {
             id: `ocr-${Date.now()}-${idx}`,
-            staffId: rowMatchedStaff ? rowMatchedStaff.id : ocrDefaultStaffId,
+            staffId: matchedStaff ? matchedStaff.id : ocrDefaultStaffId,
             date: String(item.date || ocrDate || todayString()),
             start: String(item.start || ""),
             end: String(item.end || ""),
@@ -566,15 +534,17 @@ const handleOcrRead = async () => {
             breakEnd,
             breakMinutes: computedBreak,
             printedWorkTime:
-              typeof item.printedWorkTime === "string" ? item.printedWorkTime : "",
+              typeof item.printedWorkTime === "string"
+                ? item.printedWorkTime
+                : typeof item.printed_work_time === "string"
+                ? item.printed_work_time
+                : "",
           };
         });
 
         setShifts((prev) => [...created, ...prev]);
         setOcrStatus(
-          `${created.length}件を読み取り、${
-            matchedStaff ? `「${matchedStaff.name}」さんへ` : ""
-          }振り分けました。${autoRegisteredMessage}`
+          `${created.length}件を読み取りました。2:休憩入・3:休憩出と5列目照合を確認してください。`
         );
       } else {
         setOcrStatus("シフト行を検出できませんでした。手動で追加してください。");
@@ -585,6 +555,7 @@ const handleOcrRead = async () => {
       setIsLoadingOcr(false);
     }
   };
+
   const exportCsv = () => {
     const headers = [
       "スタッフ番号",
@@ -730,7 +701,7 @@ const handleOcrRead = async () => {
         <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-sm text-emerald-950">
           <div>
             <span className="font-semibold">計算ルール：</span>
-            1(出勤)〜4(退勤) − 2〜3(休憩) を優先 ／ 5列目(印字)と照合し未確認・差異は薄い赤色表示
+            1(出勤)〜4(退勤) − (2:休憩入〜3:休憩出 / 休憩分) を優先 ／ 5列目(印字)と照合し未確認・差異は薄い赤色表示
           </div>
           <div className="font-bold text-emerald-800">
             全スタッフ手取り合計：¥{grandTotals.netWage.toLocaleString()}
@@ -746,7 +717,7 @@ const handleOcrRead = async () => {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    出勤・退勤・休憩から計算した時間を優先し、5列目印字と照合できなかった行は薄い赤背景で表示します。
+                    1:出勤、2:休憩入、3:休憩出、4:退勤、5列目印字を確認・修正できます。
                   </p>
                 </div>
                 <button
@@ -818,7 +789,7 @@ const handleOcrRead = async () => {
                     {ocrDate} の読み取り・照合データ（{dailyOcrShifts.length}件）
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    赤い行は5列目印字と計算時間の照合が未完了または差異ありです（計算値はそのまま給与に反映中）。
+                    2:休憩入と3:休憩出の両方を入力すると休憩(分)が自動計算されます。
                   </p>
                 </div>
                 <button
@@ -834,21 +805,23 @@ const handleOcrRead = async () => {
                 <table className="w-full text-sm border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                      <th className="py-3 px-3 rounded-tl-lg">スタッフ</th>
-                      <th className="py-3 px-3">1:出勤</th>
-                      <th className="py-3 px-3">4:退勤</th>
-                      <th className="py-3 px-3">休憩(分)</th>
-                      <th className="py-3 px-3">計算時間(優先)</th>
-                      <th className="py-3 px-3">5列目印字</th>
-                      <th className="py-3 px-3">照合状態</th>
-                      <th className="py-3 px-3 text-right">日給</th>
-                      <th className="py-3 px-3 rounded-tr-lg text-right">操作</th>
+                      <th className="py-3 px-2.5 rounded-tl-lg">スタッフ</th>
+                      <th className="py-3 px-2.5">1:出勤</th>
+                      <th className="py-3 px-2.5">2:休憩入</th>
+                      <th className="py-3 px-2.5">3:休憩出</th>
+                      <th className="py-3 px-2.5">4:退勤</th>
+                      <th className="py-3 px-2.5">休憩(分)</th>
+                      <th className="py-3 px-2.5">計算時間(優先)</th>
+                      <th className="py-3 px-2.5">5列目印字</th>
+                      <th className="py-3 px-2.5">照合状態</th>
+                      <th className="py-3 px-2.5 text-right">日給</th>
+                      <th className="py-3 px-2.5 rounded-tr-lg text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {dailyOcrShifts.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="py-8 text-center text-slate-400 text-sm">
+                        <td colSpan={11} className="py-8 text-center text-slate-400 text-sm">
                           {ocrDate} のデータはまだありません。
                         </td>
                       </tr>
@@ -862,7 +835,7 @@ const handleOcrRead = async () => {
                               : "hover:bg-slate-50/60"
                           }
                         >
-                          <td className="py-2.5 px-3">
+                          <td className="py-2.5 px-2.5">
                             <select
                               value={r.staffId}
                               onChange={(e) =>
@@ -877,7 +850,7 @@ const handleOcrRead = async () => {
                               ))}
                             </select>
                           </td>
-                          <td className="py-2.5 px-3">
+                          <td className="py-2.5 px-2.5">
                             <input
                               type="text"
                               value={r.start}
@@ -885,10 +858,32 @@ const handleOcrRead = async () => {
                                 updateShiftRow(r.id, { start: e.target.value })
                               }
                               placeholder="08:32"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-3">
+                          <td className="py-2.5 px-2.5">
+                            <input
+                              type="text"
+                              value={r.breakStart ?? ""}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { breakStart: e.target.value })
+                              }
+                              placeholder="--:--"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2.5 px-2.5">
+                            <input
+                              type="text"
+                              value={r.breakEnd ?? ""}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { breakEnd: e.target.value })
+                              }
+                              placeholder="--:--"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2.5 px-2.5">
                             <input
                               type="text"
                               value={r.end}
@@ -896,10 +891,10 @@ const handleOcrRead = async () => {
                                 updateShiftRow(r.id, { end: e.target.value })
                               }
                               placeholder="22:33"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-3">
+                          <td className="py-2.5 px-2.5">
                             <input
                               type="number"
                               min={0}
@@ -914,13 +909,13 @@ const handleOcrRead = async () => {
                               className="border border-slate-300 rounded-lg px-2 py-1.5 w-16 text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-3 text-xs font-bold text-slate-900">
+                          <td className="py-2.5 px-2.5 text-xs font-bold text-slate-900 whitespace-nowrap">
                             {r.calc.computedHHMM}{" "}
                             <span className="font-normal text-slate-500">
                               ({r.calc.totalMin}分)
                             </span>
                           </td>
-                          <td className="py-2.5 px-3">
+                          <td className="py-2.5 px-2.5">
                             <input
                               type="text"
                               value={r.printedWorkTime ?? ""}
@@ -930,24 +925,24 @@ const handleOcrRead = async () => {
                                 })
                               }
                               placeholder="12:58"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-20 text-xs bg-white"
+                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[72px] text-xs bg-white"
                             />
                           </td>
-                          <td className="py-2.5 px-3 text-xs">
+                          <td className="py-2.5 px-2.5 text-xs">
                             {r.calc.needsReview ? (
                               <span className="inline-block px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
                                 {r.calc.reviewReason}
                               </span>
                             ) : (
-                              <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                              <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold whitespace-nowrap">
                                 一致
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-3 text-right font-bold text-slate-900">
+                          <td className="py-2.5 px-2.5 text-right font-bold text-slate-900 whitespace-nowrap">
                             ¥{r.calc.wage.toLocaleString()}
                           </td>
-                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => openStaffSettings(r.staffId)}
@@ -1297,19 +1292,21 @@ const handleOcrRead = async () => {
                   <table className="w-full text-sm border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                        <th className="py-2.5 px-3 rounded-tl-lg">日付</th>
-                        <th className="py-2.5 px-3">1:出勤</th>
-                        <th className="py-2.5 px-3">4:退勤</th>
-                        <th className="py-2.5 px-3">休憩(分)</th>
-                        <th className="py-2.5 px-3">計算時間 / 5列目</th>
-                        <th className="py-2.5 px-3 text-right">日給</th>
-                        <th className="py-2.5 px-3 rounded-tr-lg text-right">操作</th>
+                        <th className="py-2.5 px-2.5 rounded-tl-lg">日付</th>
+                        <th className="py-2.5 px-2.5">1:出勤</th>
+                        <th className="py-2.5 px-2.5">2:休憩入</th>
+                        <th className="py-2.5 px-2.5">3:休憩出</th>
+                        <th className="py-2.5 px-2.5">4:退勤</th>
+                        <th className="py-2.5 px-2.5">休憩(分)</th>
+                        <th className="py-2.5 px-2.5">計算時間 / 5列目</th>
+                        <th className="py-2.5 px-2.5 text-right">日給</th>
+                        <th className="py-2.5 px-2.5 rounded-tr-lg text-right">操作</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {selectedStaffShifts.length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="py-6 text-center text-slate-400 text-xs">
+                          <td colSpan={9} className="py-6 text-center text-slate-400 text-xs">
                             このスタッフの勤務データはまだありません。
                           </td>
                         </tr>
@@ -1319,7 +1316,7 @@ const handleOcrRead = async () => {
                             key={r.id}
                             className={r.calc.needsReview ? "bg-red-50/80" : ""}
                           >
-                            <td className="py-2 px-3">
+                            <td className="py-2 px-2.5">
                               <input
                                 type="date"
                                 value={r.date}
@@ -1329,27 +1326,49 @@ const handleOcrRead = async () => {
                                 className="border border-slate-300 rounded-lg px-2 py-1 text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-3">
+                            <td className="py-2 px-2.5">
                               <input
                                 type="text"
                                 value={r.start}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-20 text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-3">
+                            <td className="py-2 px-2.5">
+                              <input
+                                type="text"
+                                value={r.breakStart ?? ""}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, { breakStart: e.target.value })
+                                }
+                                placeholder="--:--"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <input
+                                type="text"
+                                value={r.breakEnd ?? ""}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, { breakEnd: e.target.value })
+                                }
+                                placeholder="--:--"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2 px-2.5">
                               <input
                                 type="text"
                                 value={r.end}
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-20 text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[72px] text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-3">
+                            <td className="py-2 px-2.5">
                               <input
                                 type="number"
                                 min={0}
@@ -1364,7 +1383,7 @@ const handleOcrRead = async () => {
                                 className="border border-slate-300 rounded-lg px-2 py-1 w-16 text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-3 text-xs">
+                            <td className="py-2 px-2.5 text-xs whitespace-nowrap">
                               <span className="font-bold text-slate-900">
                                 {r.calc.computedHHMM}
                               </span>{" "}
@@ -1381,10 +1400,10 @@ const handleOcrRead = async () => {
                                 className="border border-slate-300 rounded px-1.5 py-0.5 w-16 text-xs bg-white"
                               />
                             </td>
-                            <td className="py-2 px-3 text-right font-bold text-slate-900">
+                            <td className="py-2 px-2.5 text-right font-bold text-slate-900 whitespace-nowrap">
                               ¥{r.calc.wage.toLocaleString()}
                             </td>
-                            <td className="py-2 px-3 text-right">
+                            <td className="py-2 px-2.5 text-right">
                               <button
                                 type="button"
                                 onClick={() => removeShiftRow(r.id)}
