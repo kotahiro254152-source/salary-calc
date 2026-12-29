@@ -468,7 +468,7 @@ export function App() {
     setActivePage("staff-settings");
   };
 
-  const handleOcrRead = async () => {
+const handleOcrRead = async () => {
     if (!imageFile) return;
     setIsLoadingOcr(true);
     setOcrStatus("タイムカード画像を読み取り中...");
@@ -499,11 +499,52 @@ export function App() {
       }
 
       if (Array.isArray(data.shifts) && data.shifts.length > 0) {
+        // 名前の比較用にスペース（全角・半角）を除去する関数
+        const normalizeName = (s?: string) => (s || "").replace(/[\s ]+/g, "").trim();
+
+        const rawCardName =
+          typeof data.name === "string" && data.name.trim()
+            ? data.name.trim()
+            : typeof data.shifts[0]?.staffName === "string"
+            ? data.shifts[0].staffName.trim()
+            : "";
+
+        let matchedStaff = rawCardName
+          ? staffList.find(
+              (s) => normalizeName(s.name) === normalizeName(rawCardName)
+            )
+          : undefined;
+
+        let autoRegisteredMessage = "";
+
+        // 一致するスタッフが一覧にいたらプルダウンも自動で切り替える
+        if (matchedStaff) {
+          setOcrDefaultStaffId(matchedStaff.id);
+        } else if (rawCardName) {
+          // 読み取れたのに未登録なら、新しいスタッフとして自動追加するか空枠を使う
+          const nextNum = staffList.length + 1;
+          const code = String(nextNum).padStart(3, "0");
+          const newStaff: StaffProfile = {
+            id: `staff-${Date.now()}`,
+            code,
+            name: rawCardName,
+            taxRate: 10.21,
+            otherDeduction: 0,
+          };
+          setStaffList((prev) => [...prev, newStaff]);
+          setOcrDefaultStaffId(newStaff.id);
+          matchedStaff = newStaff;
+          autoRegisteredMessage = `（未登録の「${rawCardName}」さんをスタッフ${code}として自動追加しました）`;
+        }
+
         const created: ShiftEntry[] = data.shifts.map((item: any, idx: number) => {
-          const matchedStaff =
-            typeof item.staffName === "string" && item.staffName.trim()
-              ? staffList.find((s) => s.name.trim() === item.staffName.trim())
-              : undefined;
+          const itemStaffName =
+            typeof item.staffName === "string" ? item.staffName.trim() : "";
+          const rowMatchedStaff = itemStaffName
+            ? staffList.find(
+                (s) => normalizeName(s.name) === normalizeName(itemStaffName)
+              ) || matchedStaff
+            : matchedStaff;
 
           const breakStart = typeof item.breakStart === "string" ? item.breakStart : "";
           const breakEnd = typeof item.breakEnd === "string" ? item.breakEnd : "";
@@ -517,7 +558,7 @@ export function App() {
 
           return {
             id: `ocr-${Date.now()}-${idx}`,
-            staffId: matchedStaff ? matchedStaff.id : ocrDefaultStaffId,
+            staffId: rowMatchedStaff ? rowMatchedStaff.id : ocrDefaultStaffId,
             date: String(item.date || ocrDate || todayString()),
             start: String(item.start || ""),
             end: String(item.end || ""),
@@ -531,7 +572,9 @@ export function App() {
 
         setShifts((prev) => [...created, ...prev]);
         setOcrStatus(
-          `${created.length}件を読み取りました。5列目との照合で要確認の行は薄い赤色で表示しています。`
+          `${created.length}件を読み取り、${
+            matchedStaff ? `「${matchedStaff.name}」さんへ` : ""
+          }振り分けました。${autoRegisteredMessage}`
         );
       } else {
         setOcrStatus("シフト行を検出できませんでした。手動で追加してください。");
@@ -542,7 +585,6 @@ export function App() {
       setIsLoadingOcr(false);
     }
   };
-
   const exportCsv = () => {
     const headers = [
       "スタッフ番号",
