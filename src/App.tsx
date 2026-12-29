@@ -24,6 +24,7 @@ type StaffProfile = {
 };
 
 type PageKey = "ocr" | "all-staff" | "staff-settings";
+type PeriodKey = "all" | "first-half" | "second-half";
 
 type PersistedState = {
   staffList: StaffProfile[];
@@ -46,7 +47,38 @@ function todayString(): string {
   return `${y}-${m}-${d}`;
 }
 
-function buildDateFromBaseAndDay(baseDateStr: string, rawDay: unknown): {
+function getDayNumber(dateStr: string, cardDay?: string): number | null {
+  const cardDigits = /(\d{1,2})/.exec((cardDay ?? "").trim());
+  if (cardDigits) {
+    const n = Number(cardDigits[1]);
+    if (n >= 1 && n <= 31) return n;
+  }
+  const parts = (dateStr ?? "").split("-");
+  if (parts.length === 3) {
+    const n = Number(parts[2]);
+    if (n >= 1 && n <= 31) return n;
+  }
+  return null;
+}
+
+function matchesPeriod(
+  dateStr: string,
+  cardDay: string | undefined,
+  period: PeriodKey,
+  targetMonthPrefix: string
+): boolean {
+  if (period === "all") return true;
+  if (targetMonthPrefix && !dateStr.startsWith(targetMonthPrefix)) return false;
+  const dayNum = getDayNumber(dateStr, cardDay);
+  if (dayNum === null) return false;
+  if (period === "first-half") return dayNum >= 1 && dayNum <= 15;
+  return dayNum >= 16 && dayNum <= 31;
+}
+
+function buildDateFromBaseAndDay(
+  baseDateStr: string,
+  rawDay: unknown
+): {
   date: string;
   cardDay: string;
   dayMissing: boolean;
@@ -273,6 +305,7 @@ export function App() {
   const initial = useMemo(() => loadInitialState(), []);
 
   const [activePage, setActivePage] = useState<PageKey>("ocr");
+  const [periodFilter, setPeriodFilter] = useState<PeriodKey>("all");
   const [staffList, setStaffList] = useState<StaffProfile[]>(initial.staffList);
   const [shifts, setShifts] = useState<ShiftEntry[]>(initial.shifts);
   const [selectedStaffId, setSelectedStaffId] = useState<string>(initial.selectedStaffId);
@@ -301,6 +334,16 @@ export function App() {
       // ストレージ容量超過時は無視
     }
   }, [staffList, shifts, selectedStaffId, ocrDate, ocrDefaultStaffId]);
+
+  const targetMonthPrefix = useMemo(() => {
+    const [yPart, mPart] = (ocrDate || todayString()).split("-");
+    return `${yPart}-${mPart}-`;
+  }, [ocrDate]);
+
+  const targetMonthLabel = useMemo(() => {
+    const [yPart, mPart] = (ocrDate || todayString()).split("-");
+    return `${yPart}年${Number(mPart || 1)}月`;
+  }, [ocrDate]);
 
   const staffMap = useMemo(() => {
     const map = new Map<string, StaffProfile>();
@@ -338,11 +381,50 @@ export function App() {
     });
   }, [shifts, staffMap, selectedStaff]);
 
+  const monthSplitTotals = useMemo(() => {
+    const calcBucket = (rows: typeof calculatedShifts) => {
+      const baseMin = rows.reduce((acc, r) => acc + r.calc.baseMin, 0);
+      const lateMin = rows.reduce((acc, r) => acc + r.calc.lateMin, 0);
+      const grossWage = rows.reduce((acc, r) => acc + r.calc.wage, 0);
+      const reviewCount = rows.filter((r) => r.calc.needsReview).length;
+      return {
+        shiftCount: rows.length,
+        baseMin,
+        lateMin,
+        totalMin: baseMin + lateMin,
+        grossWage,
+        reviewCount,
+      };
+    };
+
+    const monthRows = calculatedShifts.filter((r) =>
+      r.date.startsWith(targetMonthPrefix)
+    );
+    const firstRows = monthRows.filter((r) =>
+      matchesPeriod(r.date, r.cardDay, "first-half", targetMonthPrefix)
+    );
+    const secondRows = monthRows.filter((r) =>
+      matchesPeriod(r.date, r.cardDay, "second-half", targetMonthPrefix)
+    );
+
+    return {
+      firstHalf: calcBucket(firstRows),
+      secondHalf: calcBucket(secondRows),
+      fullMonth: calcBucket(monthRows),
+    };
+  }, [calculatedShifts, targetMonthPrefix]);
+
   const staffSummaries = useMemo(() => {
     return staffList.map((staff) => {
       const targetRows = calculatedShifts.filter((r) => {
         if (r.staffId !== staff.id) return false;
         if (dateFilter && r.date !== dateFilter) return false;
+        if (
+          !dateFilter &&
+          !matchesPeriod(r.date, r.cardDay, periodFilter, targetMonthPrefix)
+        ) {
+          return false;
+        }
         return true;
       });
       const baseMin = targetRows.reduce((acc, r) => acc + r.calc.baseMin, 0);
@@ -366,7 +448,7 @@ export function App() {
         netWage,
       };
     });
-  }, [staffList, calculatedShifts, dateFilter]);
+  }, [staffList, calculatedShifts, dateFilter, periodFilter, targetMonthPrefix]);
 
   const filteredStaffSummaries = useMemo(() => {
     const q = staffFilter.trim().toLowerCase();
@@ -623,7 +705,6 @@ export function App() {
           };
         });
 
-        // 同一スタッフ・同日・同一出勤/退勤の重複行は追加せず更新（未確認だった項目の補完・再確認）
         let addedCount = 0;
         let updatedCount = 0;
         const nextShifts = [...shifts];
@@ -681,7 +762,14 @@ export function App() {
   };
 
   const exportCsv = () => {
+    const periodLabel =
+      periodFilter === "first-half"
+        ? "前半(1-15日)"
+        : periodFilter === "second-half"
+        ? "後半(16-月末)"
+        : "全期間";
     const headers = [
+      "締め区分",
       "スタッフ番号",
       "氏名",
       "対象件数",
@@ -695,6 +783,7 @@ export function App() {
     ];
     const lines = staffSummaries.map((s) =>
       [
+        periodLabel,
         s.staff.code,
         `"${s.staff.name.replace(/"/g, '""')}"`,
         s.shiftCount,
@@ -714,7 +803,13 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `salary-summary-${dateFilter || todayString()}.csv`;
+    const suffix =
+      periodFilter === "first-half"
+        ? "1-15"
+        : periodFilter === "second-half"
+        ? "16-end"
+        : "all";
+    a.download = `salary-summary-${ocrDate.slice(0, 7)}-${suffix}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -736,16 +831,49 @@ export function App() {
   };
 
   const dailyOcrShifts = useMemo(() => {
-    const [yPart, mPart] = (ocrDate || todayString()).split("-");
-    const ymPrefix = `${yPart}-${mPart}-`;
-    return calculatedShifts.filter(
-      (r) => r.date === ocrDate || r.date.startsWith(ymPrefix)
-    );
-  }, [calculatedShifts, ocrDate]);
+    return calculatedShifts.filter((r) => {
+      if (!r.date.startsWith(targetMonthPrefix)) return false;
+      return matchesPeriod(r.date, r.cardDay, periodFilter, targetMonthPrefix);
+    });
+  }, [calculatedShifts, targetMonthPrefix, periodFilter]);
 
   const selectedStaffShifts = useMemo(() => {
-    return calculatedShifts.filter((r) => r.staffId === selectedStaff.id);
-  }, [calculatedShifts, selectedStaff.id]);
+    return calculatedShifts.filter((r) => {
+      if (r.staffId !== selectedStaff.id) return false;
+      return matchesPeriod(r.date, r.cardDay, periodFilter, targetMonthPrefix);
+    });
+  }, [calculatedShifts, selectedStaff.id, periodFilter, targetMonthPrefix]);
+
+  const selectedStaffSplit = useMemo(() => {
+    const monthRows = calculatedShifts.filter(
+      (r) =>
+        r.staffId === selectedStaff.id && r.date.startsWith(targetMonthPrefix)
+    );
+    const first = monthRows.filter((r) =>
+      matchesPeriod(r.date, r.cardDay, "first-half", targetMonthPrefix)
+    );
+    const second = monthRows.filter((r) =>
+      matchesPeriod(r.date, r.cardDay, "second-half", targetMonthPrefix)
+    );
+    const calcStaffBucket = (rows: typeof monthRows) => {
+      const baseMin = rows.reduce((acc, r) => acc + r.calc.baseMin, 0);
+      const lateMin = rows.reduce((acc, r) => acc + r.calc.lateMin, 0);
+      const grossWage = rows.reduce((acc, r) => acc + r.calc.wage, 0);
+      const taxAmount = Math.floor(
+        grossWage * (Math.max(0, selectedStaff.taxRate) / 100)
+      );
+      const netWage = Math.max(
+        0,
+        grossWage - taxAmount - Math.max(0, selectedStaff.otherDeduction)
+      );
+      return { count: rows.length, baseMin, lateMin, grossWage, netWage };
+    };
+    return {
+      firstHalf: calcStaffBucket(first),
+      secondHalf: calcStaffBucket(second),
+      fullMonth: calcStaffBucket(monthRows),
+    };
+  }, [calculatedShifts, selectedStaff, targetMonthPrefix]);
 
   const selectedStaffSummary = useMemo(() => {
     return (
@@ -763,6 +891,51 @@ export function App() {
       }
     );
   }, [staffSummaries, selectedStaff]);
+
+  const periodBadgeLabel =
+    periodFilter === "first-half"
+      ? `${targetMonthLabel} 前半（1〜15日）`
+      : periodFilter === "second-half"
+      ? `${targetMonthLabel} 後半（16日〜月末）`
+      : `${targetMonthLabel} 全期間`;
+
+  const renderPeriodTabs = () => (
+    <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200/80">
+      <button
+        type="button"
+        onClick={() => setPeriodFilter("first-half")}
+        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+          periodFilter === "first-half"
+            ? "bg-emerald-600 text-white shadow-xs"
+            : "text-slate-600 hover:text-slate-900"
+        }`}
+      >
+        前半（1〜15日）
+      </button>
+      <button
+        type="button"
+        onClick={() => setPeriodFilter("second-half")}
+        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+          periodFilter === "second-half"
+            ? "bg-emerald-600 text-white shadow-xs"
+            : "text-slate-600 hover:text-slate-900"
+        }`}
+      >
+        後半（16日〜月末）
+      </button>
+      <button
+        type="button"
+        onClick={() => setPeriodFilter("all")}
+        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+          periodFilter === "all"
+            ? "bg-white text-slate-900 shadow-xs"
+            : "text-slate-600 hover:text-slate-900"
+        }`}
+      >
+        月間すべて
+      </button>
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-800">
@@ -827,14 +1000,92 @@ export function App() {
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
         <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-sm text-emerald-950">
-          <div>
-            <span className="font-semibold">計算ルール：</span>
-            左の横向き日にち＋1(出勤)〜4(退勤) − (2:休憩入〜3:休憩出 / 休憩分) ／ 重複は更新し、未確認・差異は薄い赤色表示
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-bold">15日締め集計：{periodBadgeLabel}</span>
+            {renderPeriodTabs()}
           </div>
           <div className="font-bold text-emerald-800">
-            全スタッフ手取り合計：¥{grandTotals.netWage.toLocaleString()}
+            表示中の手取り合計：¥{grandTotals.netWage.toLocaleString()}
           </div>
         </div>
+
+        {/* 15日締め・2回分けサマリー */}
+        <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div
+            onClick={() => setPeriodFilter("first-half")}
+            className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
+              periodFilter === "first-half"
+                ? "bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500"
+                : "bg-white border-slate-200 hover:border-emerald-300"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-emerald-700">
+                前半（{targetMonthLabel} 1〜15日）
+              </span>
+              <span className="text-xs text-slate-500">
+                {monthSplitTotals.firstHalf.shiftCount}件
+              </span>
+            </div>
+            <div className="text-2xl font-extrabold text-slate-900 mt-1.5">
+              ¥{monthSplitTotals.firstHalf.grossWage.toLocaleString()}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              通常 {monthSplitTotals.firstHalf.baseMin}分 ／ 20:30以降{" "}
+              {monthSplitTotals.firstHalf.lateMin}分
+            </div>
+          </div>
+
+          <div
+            onClick={() => setPeriodFilter("second-half")}
+            className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
+              periodFilter === "second-half"
+                ? "bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500"
+                : "bg-white border-slate-200 hover:border-emerald-300"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-emerald-700">
+                後半（{targetMonthLabel} 16日〜月末）
+              </span>
+              <span className="text-xs text-slate-500">
+                {monthSplitTotals.secondHalf.shiftCount}件
+              </span>
+            </div>
+            <div className="text-2xl font-extrabold text-slate-900 mt-1.5">
+              ¥{monthSplitTotals.secondHalf.grossWage.toLocaleString()}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              通常 {monthSplitTotals.secondHalf.baseMin}分 ／ 20:30以降{" "}
+              {monthSplitTotals.secondHalf.lateMin}分
+            </div>
+          </div>
+
+          <div
+            onClick={() => setPeriodFilter("all")}
+            className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
+              periodFilter === "all"
+                ? "bg-slate-50 border-slate-400 ring-1 ring-slate-300"
+                : "bg-white border-slate-200 hover:border-slate-300"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-600">
+                月間合計（{targetMonthLabel}）
+              </span>
+              <span className="text-xs text-slate-500">
+                {monthSplitTotals.fullMonth.shiftCount}件
+              </span>
+            </div>
+            <div className="text-2xl font-extrabold text-emerald-700 mt-1.5">
+              ¥{monthSplitTotals.fullMonth.grossWage.toLocaleString()}
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              通常 {monthSplitTotals.fullMonth.baseMin}分 ／ 20:30以降{" "}
+              {monthSplitTotals.fullMonth.lateMin}分
+            </div>
+          </div>
+        </section>
 
         {activePage === "ocr" && (
           <div className="space-y-6">
@@ -845,7 +1096,7 @@ export function App() {
                     日次タイムカード読み取り
                   </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    時間の左にある横向き日にちを抽出し、同日・同一打刻の重複は自動で更新します。
+                    時間の左にある横向き日にちを抽出し、1〜15日／16日〜月末に自動で振り分けます。
                   </p>
                 </div>
                 <button
@@ -914,10 +1165,10 @@ export function App() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    {ocrDate.slice(0, 7)} の読み取り・照合データ（{dailyOcrShifts.length}件）
+                    {periodBadgeLabel} の読み取り・照合データ（{dailyOcrShifts.length}件）
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    横向き日にち・5列目照合が未確認または差異がある行は薄い赤色で表示されます。
+                    上の「前半（1〜15日）」「後半（16日〜月末）」ボタンで表示と合計を切り替えられます。
                   </p>
                 </div>
                 <button
@@ -933,7 +1184,8 @@ export function App() {
                 <table className="w-full text-sm border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                      <th className="py-3 px-2 rounded-tl-lg">日にち(日)</th>
+                      <th className="py-3 px-2 rounded-tl-lg">日</th>
+                      <th className="py-3 px-2">区分</th>
                       <th className="py-3 px-2">日付</th>
                       <th className="py-3 px-2">スタッフ</th>
                       <th className="py-3 px-2">1:出勤</th>
@@ -951,181 +1203,205 @@ export function App() {
                   <tbody className="divide-y divide-slate-100">
                     {dailyOcrShifts.length === 0 ? (
                       <tr>
-                        <td colSpan={13} className="py-8 text-center text-slate-400 text-sm">
-                          対象月のデータはまだありません。
+                        <td colSpan={14} className="py-8 text-center text-slate-400 text-sm">
+                          {periodBadgeLabel} のデータはまだありません。
                         </td>
                       </tr>
                     ) : (
-                      dailyOcrShifts.map((r) => (
-                        <tr
-                          key={r.id}
-                          className={
-                            r.calc.needsReview
-                              ? "bg-red-50/80 hover:bg-red-50"
-                              : "hover:bg-slate-50/60"
-                          }
-                        >
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="text"
-                              value={r.cardDay ?? ""}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                const digits = /(\d{1,2})/.exec(val);
-                                const [yPart, mPart] = r.date.split("-");
-                                const nextDate =
-                                  digits && Number(digits[1]) >= 1 && Number(digits[1]) <= 31
-                                    ? `${yPart}-${mPart}-${String(Number(digits[1])).padStart(
-                                        2,
-                                        "0"
-                                      )}`
-                                    : r.date;
-                                updateShiftRow(r.id, {
-                                  cardDay: val,
-                                  date: nextDate,
-                                });
-                              }}
-                              placeholder="日"
-                              className="border border-slate-300 rounded-lg px-1.5 py-1.5 w-12 text-center text-xs font-bold bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="date"
-                              value={r.date}
-                              onChange={(e) => {
-                                const nextDate = e.target.value;
-                                const dVal = String(Number(nextDate.split("-")[2] || ""));
-                                updateShiftRow(r.id, {
-                                  date: nextDate,
-                                  cardDay: dVal,
-                                });
-                              }}
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <select
-                              value={r.staffId}
-                              onChange={(e) =>
-                                updateShiftRow(r.id, { staffId: e.target.value })
-                              }
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
-                            >
-                              {staffList.map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.code} - {s.name}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="text"
-                              value={r.start}
-                              onChange={(e) =>
-                                updateShiftRow(r.id, { start: e.target.value })
-                              }
-                              placeholder="08:32"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="text"
-                              value={r.breakStart ?? ""}
-                              onChange={(e) =>
-                                updateShiftRow(r.id, { breakStart: e.target.value })
-                              }
-                              placeholder="--:--"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="text"
-                              value={r.breakEnd ?? ""}
-                              onChange={(e) =>
-                                updateShiftRow(r.id, { breakEnd: e.target.value })
-                              }
-                              placeholder="--:--"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="text"
-                              value={r.end}
-                              onChange={(e) =>
-                                updateShiftRow(r.id, { end: e.target.value })
-                              }
-                              placeholder="22:33"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="number"
-                              min={0}
-                              value={r.calc.effectiveBreakMin}
-                              onChange={(e) =>
-                                updateShiftRow(r.id, {
-                                  breakStart: "",
-                                  breakEnd: "",
-                                  breakMinutes: Number(e.target.value) || 0,
-                                })
-                              }
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-14 text-xs bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2 text-xs font-bold text-slate-900 whitespace-nowrap">
-                            {r.calc.computedHHMM}
-                          </td>
-                          <td className="py-2.5 px-2">
-                            <input
-                              type="text"
-                              value={r.printedWorkTime ?? ""}
-                              onChange={(e) =>
-                                updateShiftRow(r.id, {
-                                  printedWorkTime: e.target.value,
-                                })
-                              }
-                              placeholder="12:58"
-                              className="border border-slate-300 rounded-lg px-2 py-1.5 w-[68px] text-xs bg-white"
-                            />
-                          </td>
-                          <td className="py-2.5 px-2 text-xs">
-                            {r.calc.needsReview ? (
-                              <span className="inline-block px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
-                                {r.calc.reviewReason}
+                      dailyOcrShifts.map((r) => {
+                        const dNum = getDayNumber(r.date, r.cardDay);
+                        const isFirst = dNum !== null && dNum <= 15;
+                        return (
+                          <tr
+                            key={r.id}
+                            className={
+                              r.calc.needsReview
+                                ? "bg-red-50/80 hover:bg-red-50"
+                                : "hover:bg-slate-50/60"
+                            }
+                          >
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="text"
+                                value={r.cardDay ?? ""}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  const digits = /(\d{1,2})/.exec(val);
+                                  const [yPart, mPart] = r.date.split("-");
+                                  const nextDate =
+                                    digits &&
+                                    Number(digits[1]) >= 1 &&
+                                    Number(digits[1]) <= 31
+                                      ? `${yPart}-${mPart}-${String(
+                                          Number(digits[1])
+                                        ).padStart(2, "0")}`
+                                      : r.date;
+                                  updateShiftRow(r.id, {
+                                    cardDay: val,
+                                    date: nextDate,
+                                  });
+                                }}
+                                placeholder="日"
+                                className="border border-slate-300 rounded-lg px-1.5 py-1.5 w-11 text-center text-xs font-bold bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2 whitespace-nowrap">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold ${
+                                  dNum === null
+                                    ? "bg-slate-100 text-slate-500"
+                                    : isFirst
+                                    ? "bg-sky-50 text-sky-700 border border-sky-200"
+                                    : "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                }`}
+                              >
+                                {dNum === null ? "未定" : isFirst ? "前半" : "後半"}
                               </span>
-                            ) : (
-                              <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold whitespace-nowrap">
-                                一致
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
-                            ¥{r.calc.wage.toLocaleString()}
-                          </td>
-                          <td className="py-2.5 px-2 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => openStaffSettings(r.staffId)}
-                              className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-emerald-700 hover:bg-emerald-50 mr-1"
-                            >
-                              個別
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => removeShiftRow(r.id)}
-                              className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
-                            >
-                              削除
-                            </button>
-                          </td>
-                        </tr>
-                      ))
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="date"
+                                value={r.date}
+                                onChange={(e) => {
+                                  const nextDate = e.target.value;
+                                  const dVal = String(
+                                    Number(nextDate.split("-")[2] || "")
+                                  );
+                                  updateShiftRow(r.id, {
+                                    date: nextDate,
+                                    cardDay: dVal,
+                                  });
+                                }}
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <select
+                                value={r.staffId}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, { staffId: e.target.value })
+                                }
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
+                              >
+                                {staffList.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.code} - {s.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="text"
+                                value={r.start}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, { start: e.target.value })
+                                }
+                                placeholder="08:32"
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="text"
+                                value={r.breakStart ?? ""}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, {
+                                    breakStart: e.target.value,
+                                  })
+                                }
+                                placeholder="--:--"
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="text"
+                                value={r.breakEnd ?? ""}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, {
+                                    breakEnd: e.target.value,
+                                  })
+                                }
+                                placeholder="--:--"
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="text"
+                                value={r.end}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, { end: e.target.value })
+                                }
+                                placeholder="22:33"
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="number"
+                                min={0}
+                                value={r.calc.effectiveBreakMin}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, {
+                                    breakStart: "",
+                                    breakEnd: "",
+                                    breakMinutes: Number(e.target.value) || 0,
+                                  })
+                                }
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 w-14 text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2 text-xs font-bold text-slate-900 whitespace-nowrap">
+                              {r.calc.computedHHMM}
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <input
+                                type="text"
+                                value={r.printedWorkTime ?? ""}
+                                onChange={(e) =>
+                                  updateShiftRow(r.id, {
+                                    printedWorkTime: e.target.value,
+                                  })
+                                }
+                                placeholder="12:58"
+                                className="border border-slate-300 rounded-lg px-2 py-1.5 w-[64px] text-xs bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-2 text-xs">
+                              {r.calc.needsReview ? (
+                                <span className="inline-block px-2 py-0.5 rounded bg-red-100 text-red-800 border border-red-200 font-semibold">
+                                  {r.calc.reviewReason}
+                                </span>
+                              ) : (
+                                <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold whitespace-nowrap">
+                                  一致
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
+                              ¥{r.calc.wage.toLocaleString()}
+                            </td>
+                            <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => openStaffSettings(r.staffId)}
+                                className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-emerald-700 hover:bg-emerald-50 mr-1"
+                              >
+                                個別
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => removeShiftRow(r.id)}
+                                className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
+                              >
+                                削除
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -1136,42 +1412,14 @@ export function App() {
 
         {activePage === "all-staff" && (
           <div className="space-y-6">
-            <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white rounded-2xl border border-slate-200 p-5">
-                <div className="text-xs font-semibold text-slate-500">対象スタッフ数</div>
-                <div className="text-2xl font-extrabold text-slate-900 mt-1">
-                  {staffList.length}名
-                </div>
-              </div>
-              <div className="bg-white rounded-2xl border border-slate-200 p-5">
-                <div className="text-xs font-semibold text-slate-500">
-                  合計勤務（通常 / 20:30以降）
-                </div>
-                <div className="text-lg font-extrabold text-slate-900 mt-1.5">
-                  {grandTotals.baseMin}分 /{" "}
-                  <span className="text-emerald-700">{grandTotals.lateMin}分</span>
-                </div>
-              </div>
-              <div className="bg-white rounded-2xl border border-slate-200 p-5">
-                <div className="text-xs font-semibold text-slate-500">全スタッフ総支給額</div>
-                <div className="text-2xl font-extrabold text-slate-900 mt-1">
-                  ¥{grandTotals.grossWage.toLocaleString()}
-                </div>
-              </div>
-              <div className="bg-white rounded-2xl border border-slate-200 p-5">
-                <div className="text-xs font-semibold text-slate-500">全スタッフ手取り目安</div>
-                <div className="text-2xl font-extrabold text-emerald-700 mt-1">
-                  ¥{grandTotals.netWage.toLocaleString()}
-                </div>
-              </div>
-            </section>
-
             <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-lg font-bold text-slate-900">全スタッフ集計一覧</h1>
+                  <h1 className="text-lg font-bold text-slate-900">
+                    全スタッフ集計一覧（{periodBadgeLabel}）
+                  </h1>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    要確認の行があるスタッフは薄い赤色で表示されます。
+                    15日締めの前半・後半を切り替えてCSV出力できます。
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -1194,7 +1442,7 @@ export function App() {
                       onClick={() => setDateFilter("")}
                       className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50"
                     >
-                      全期間に戻す
+                      日付指定解除
                     </button>
                   )}
                   <button
@@ -1333,6 +1581,45 @@ export function App() {
             </aside>
 
             <div className="lg:col-span-8 space-y-6">
+              <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="bg-white rounded-xl border border-slate-200 p-4">
+                  <div className="text-xs font-bold text-sky-700">
+                    前半（1〜15日）
+                  </div>
+                  <div className="text-xl font-extrabold text-slate-900 mt-1">
+                    ¥{selectedStaffSplit.firstHalf.grossWage.toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {selectedStaffSplit.firstHalf.count}件・手取り目安 ¥
+                    {selectedStaffSplit.firstHalf.netWage.toLocaleString()}
+                  </div>
+                </div>
+                <div className="bg-white rounded-xl border border-slate-200 p-4">
+                  <div className="text-xs font-bold text-emerald-700">
+                    後半（16日〜月末）
+                  </div>
+                  <div className="text-xl font-extrabold text-slate-900 mt-1">
+                    ¥{selectedStaffSplit.secondHalf.grossWage.toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {selectedStaffSplit.secondHalf.count}件・手取り目安 ¥
+                    {selectedStaffSplit.secondHalf.netWage.toLocaleString()}
+                  </div>
+                </div>
+                <div className="bg-white rounded-xl border border-slate-200 p-4">
+                  <div className="text-xs font-bold text-slate-600">
+                    月間合計（{targetMonthLabel}）
+                  </div>
+                  <div className="text-xl font-extrabold text-emerald-700 mt-1">
+                    ¥{selectedStaffSplit.fullMonth.grossWage.toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {selectedStaffSplit.fullMonth.count}件・手取り目安 ¥
+                    {selectedStaffSplit.fullMonth.netWage.toLocaleString()}
+                  </div>
+                </div>
+              </section>
+
               <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1344,7 +1631,7 @@ export function App() {
                     </p>
                   </div>
                   <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    手取り目安：¥{selectedStaffSummary.netWage.toLocaleString()}
+                    表示期間 手取り：¥{selectedStaffSummary.netWage.toLocaleString()}
                   </span>
                 </div>
 
@@ -1474,7 +1761,7 @@ export function App() {
                       {selectedStaffShifts.length === 0 ? (
                         <tr>
                           <td colSpan={10} className="py-6 text-center text-slate-400 text-xs">
-                            このスタッフの勤務データはまだありません。
+                            表示期間の勤務データはまだありません。
                           </td>
                         </tr>
                       ) : (
@@ -1503,7 +1790,7 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { start: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-2">
@@ -1511,10 +1798,12 @@ export function App() {
                                 type="text"
                                 value={r.breakStart ?? ""}
                                 onChange={(e) =>
-                                  updateShiftRow(r.id, { breakStart: e.target.value })
+                                  updateShiftRow(r.id, {
+                                    breakStart: e.target.value,
+                                  })
                                 }
                                 placeholder="--:--"
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-2">
@@ -1522,10 +1811,12 @@ export function App() {
                                 type="text"
                                 value={r.breakEnd ?? ""}
                                 onChange={(e) =>
-                                  updateShiftRow(r.id, { breakEnd: e.target.value })
+                                  updateShiftRow(r.id, {
+                                    breakEnd: e.target.value,
+                                  })
                                 }
                                 placeholder="--:--"
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-2">
@@ -1535,7 +1826,7 @@ export function App() {
                                 onChange={(e) =>
                                   updateShiftRow(r.id, { end: e.target.value })
                                 }
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[68px] text-xs bg-white"
+                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
                               />
                             </td>
                             <td className="py-2 px-2">
@@ -1594,7 +1885,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：横向き日にち＋重複更新＋計算時間優先で自動保存します。</span>
+          <span>毎日処理用：15日締め（前半1〜15日 / 後半16日〜月末）集計・自動保存対応。</span>
           <button
             type="button"
             onClick={resetAllData}
