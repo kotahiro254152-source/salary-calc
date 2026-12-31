@@ -32,6 +32,40 @@ async function replyLineMessage(replyToken: string, text: string) {
   });
 }
 
+// ★ここを追加：お疲れ様・ありがとう系の公式スタンプ一覧
+const OTSUKARE_STICKERS = [
+  { packageId: "446", stickerId: "1988" }, // ブラウン お辞儀（ありがとう・お疲れ様）
+  { packageId: "446", stickerId: "1989" }, // コニー お辞儀
+  { packageId: "446", stickerId: "1992" }, // ブラウン グッド！
+  { packageId: "446", stickerId: "1993" }, // コニー グッド！
+  { packageId: "446", stickerId: "1994" }, // ムーン お疲れ様
+  { packageId: "789", stickerId: "10855" }, // ブラウン いいね
+  { packageId: "789", stickerId: "10862" }, // コニー やったー
+  { packageId: "11537", stickerId: "52002734" }, // ブラウン ありがとう
+];
+
+async function replyRandomSticker(replyToken: string) {
+  const pick =
+    OTSUKARE_STICKERS[Math.floor(Math.random() * OTSUKARE_STICKERS.length)];
+  await fetch("https://api.line.me/v2/bot/message/reply", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}`,
+    },
+    body: JSON.stringify({
+      replyToken,
+      messages: [
+        {
+          type: "sticker",
+          packageId: pick.packageId,
+          stickerId: pick.stickerId,
+        },
+      ],
+    }),
+  });
+}
+
 async function fetchLineImageBase64(messageId: string): Promise<string> {
   const res = await fetch(
     `https://api-data.line.me/v2/bot/message/${messageId}/content`,
@@ -234,12 +268,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }),
       });
 
-      // 5. LINEに完了返信
-      const replyText =
-        `✅ ${addedSummaries.length}件を登録しました！\n` +
-        addedSummaries.slice(0, 10).join("\n") +
-        (addedSummaries.length > 10 ? `\n...他${addedSummaries.length - 10}件` : "");
-      await replyLineMessage(replyToken, replyText);
+      // ★ここを変更：5. LINEに完了返信（ランダムでお疲れ様スタンプを送信）
+      await replyRandomSticker(replyToken);
     } catch (err: any) {
       await replyLineMessage(
         replyToken,
