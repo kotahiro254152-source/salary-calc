@@ -29,13 +29,15 @@ type StaffProfile = {
   name: string;
   taxRate: number;
   otherDeduction: number;
+  otherAllowance?: number; // その他手当（自由加算・円）
   customBaseWage?: number;
   customLateWage?: number;
   transportPerTrip?: number; // 往復1回の交通費（円）
   savingsLogs?: SavingsLog[]; // 貯金・引出の履歴
+  deleted?: boolean; // 削除済みフラグ（データは残す）
 };
 
-type PageKey = "ocr" | "all-staff" | "staff-settings";
+type PageKey = "ocr" | "all-staff" | "staff-settings" | "deleted-staff";
 type PeriodKey = "all" | "first-half" | "second-half";
 type SortKey = "date-asc" | "date-desc" | "staff-asc" | "review-first";
 
@@ -58,9 +60,6 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_MO4305NvX3dDm64CKLzs-A_M-t73n1k
 const SUPABASE_TABLE = "salary_app_state";
 const SUPABASE_ROW_ID = "main";
 
-/**
- * 全角英数・記号（数字・ピリオド・コロン・ハイフン等）を半角へ変換する共通関数
- */
 function toHalfWidthAscii(raw: string): string {
   if (!raw) return "";
   return raw
@@ -272,8 +271,10 @@ function createInitialStaff(): StaffProfile[] {
       name: num === 1 ? "小谷彰宏" : num === 2 ? "安藤玲美" : `スタッフ ${code}`,
       taxRate: 10.21,
       otherDeduction: 0,
+      otherAllowance: 0,
       transportPerTrip: 0,
       savingsLogs: [],
+      deleted: false,
     };
   });
 }
@@ -489,7 +490,6 @@ export function App() {
   const [staffFilter, setStaffFilter] = useState<string>("");
   const [dateFilter, setDateFilter] = useState<string>("");
 
-  // クラウド同期ステータス
   const [syncStatus, setSyncStatus] = useState<
     "idle" | "loading" | "saving" | "synced" | "error"
   >("loading");
@@ -497,36 +497,43 @@ export function App() {
   const hasLoadedCloudRef = useRef<boolean>(false);
   const skipNextSaveRef = useRef<boolean>(false);
 
+  const activeStaffList = useMemo(
+    () => staffList.filter((s) => !s.deleted),
+    [staffList]
+  );
+
+  const deletedStaffList = useMemo(
+    () => staffList.filter((s) => Boolean(s.deleted)),
+    [staffList]
+  );
+
   const saveToSupabase = useCallback(async (payload: PersistedState) => {
     try {
       setSyncStatus("saving");
       setSyncMessage("クラウド保存中...");
-      const res = await fetch(
-        `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`,
-        {
-          method: "POST",
-          headers: {
-            apikey: SUPABASE_PUBLISHABLE_KEY,
-            "Content-Type": "application/json",
-            Prefer: "resolution=merge-duplicates",
-          },
-          body: JSON.stringify({
-            id: SUPABASE_ROW_ID,
-            data: payload,
-            updated_at: new Date().toISOString(),
-          }),
-        }
-      );
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`, {
+        method: "POST",
+        headers: {
+          apikey: SUPABASE_PUBLISHABLE_KEY,
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates",
+        },
+        body: JSON.stringify({
+          id: SUPABASE_ROW_ID,
+          data: payload,
+          updated_at: new Date().toISOString(),
+        }),
+      });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
       setSyncStatus("synced");
       setSyncMessage("☁ クラウド同期済");
-      } catch (err: any) {
+    } catch (err: any) {
       setSyncStatus("error");
       setSyncMessage(`保存エラー: ${err?.message || "不明"}`);
     }
-    }, []);
+  }, []);
 
   const loadFromSupabase = useCallback(
     async (pushIfEmpty = false) => {
@@ -539,7 +546,6 @@ export function App() {
             method: "GET",
             headers: {
               apikey: SUPABASE_PUBLISHABLE_KEY,
-
             },
           }
         );
@@ -577,7 +583,6 @@ export function App() {
           setSyncStatus("synced");
           setSyncMessage("☁ クラウド同期済");
         } else if (pushIfEmpty) {
-          // クラウドにまだデータがない初回は、この端末のデータをアップロード
           await saveToSupabase({
             staffList: initial.staffList,
             shifts: initial.shifts,
@@ -589,23 +594,20 @@ export function App() {
           setSyncStatus("synced");
           setSyncMessage("☁ クラウド同期済");
         }
-        } catch (err: any) {
+      } catch (err: any) {
         setSyncStatus("error");
         setSyncMessage(`読込エラー: ${err?.message || "不明"}`);
       } finally {
-
         hasLoadedCloudRef.current = true;
       }
     },
     [initial, saveToSupabase]
   );
 
-  // 初回起動時にクラウドから最新データを自動取得
   useEffect(() => {
     loadFromSupabase(true);
   }, [loadFromSupabase]);
 
-  // localStorage自動保存（4MB上限自動整理）＋ Supabaseへ自動保存（0.8秒デバウンス）
   useEffect(() => {
     const MAX_STORAGE_BYTES = 4 * 1024 * 1024;
     let safeShifts = [...shifts];
@@ -689,15 +691,18 @@ export function App() {
   }, [staffList]);
 
   const selectedStaff =
-    staffMap.get(selectedStaffId) ||
+    activeStaffList.find((s) => s.id === selectedStaffId) ||
+    activeStaffList[0] ||
     staffList[0] || {
       id: "staff-001",
       code: "001",
       name: "小谷彰宏",
       taxRate: 10.21,
       otherDeduction: 0,
+      otherAllowance: 0,
       transportPerTrip: 0,
       savingsLogs: [],
+      deleted: false,
     };
 
   useEffect(() => {
@@ -744,8 +749,8 @@ export function App() {
       };
     };
 
-    const monthRows = calculatedShifts.filter((r) =>
-      r.date.startsWith(targetMonthPrefix)
+    const monthRows = calculatedShifts.filter(
+      (r) => !r.staff.deleted && r.date.startsWith(targetMonthPrefix)
     );
     const firstRows = monthRows.filter((r) =>
       matchesPeriod(r.date, r.cardDay, "first-half", targetMonthPrefix)
@@ -762,7 +767,7 @@ export function App() {
   }, [calculatedShifts, targetMonthPrefix]);
 
   const staffSummaries = useMemo(() => {
-    return staffList.map((staff) => {
+    return activeStaffList.map((staff) => {
       const targetRows = calculatedShifts.filter((r) => {
         if (r.staffId !== staff.id) return false;
         if (dateFilter && r.date !== dateFilter) return false;
@@ -781,9 +786,10 @@ export function App() {
       const reviewCount = targetRows.filter((r) => r.calc.needsReview).length;
       const taxAmount = Math.floor(grossWage * (Math.max(0, staff.taxRate) / 100));
       const deductionAmount = Math.max(0, staff.otherDeduction);
+      const allowanceAmount = Math.max(0, Number(staff.otherAllowance) || 0);
       const netWage = Math.max(
         0,
-        grossWage + transportTotal - taxAmount - deductionAmount
+        grossWage + transportTotal + allowanceAmount - taxAmount - deductionAmount
       );
       const savingsBalance = calcSavingsBalance(staff);
 
@@ -798,11 +804,12 @@ export function App() {
         transportTotal,
         taxAmount,
         deductionAmount,
+        allowanceAmount,
         netWage,
         savingsBalance,
       };
     });
-  }, [staffList, calculatedShifts, dateFilter, periodFilter, targetMonthPrefix]);
+  }, [activeStaffList, calculatedShifts, dateFilter, periodFilter, targetMonthPrefix]);
 
   const filteredStaffSummaries = useMemo(() => {
     const q = staffFilter.trim().toLowerCase();
@@ -822,6 +829,7 @@ export function App() {
         acc.lateMin += item.lateMin;
         acc.grossWage += item.grossWage;
         acc.transportTotal += item.transportTotal;
+        acc.allowanceAmount += item.allowanceAmount;
         acc.taxAmount += item.taxAmount;
         acc.deductionAmount += item.deductionAmount;
         acc.netWage += item.netWage;
@@ -833,6 +841,7 @@ export function App() {
         lateMin: 0,
         grossWage: 0,
         transportTotal: 0,
+        allowanceAmount: 0,
         taxAmount: 0,
         deductionAmount: 0,
         netWage: 0,
@@ -843,6 +852,27 @@ export function App() {
 
   const updateStaff = (id: string, patch: Partial<StaffProfile>) => {
     setStaffList((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
+  };
+
+  const softDeleteStaff = (id: string) => {
+    const target = staffMap.get(id);
+    if (!target) return;
+    const ok = window.confirm(
+      `「${target.name}（${target.code}）」を削除済み一覧へ移動しますか？\n※勤務データや過去の給料記録はすべて残ります。あとからいつでも戻せます。`
+    );
+    if (!ok) return;
+    updateStaff(id, { deleted: true });
+    const nextActive = activeStaffList.find((s) => s.id !== id);
+    if (nextActive && selectedStaffId === id) {
+      setSelectedStaffId(nextActive.id);
+    }
+    if (nextActive && ocrDefaultStaffId === id) {
+      setOcrDefaultStaffId(nextActive.id);
+    }
+  };
+
+  const restoreStaff = (id: string) => {
+    updateStaff(id, { deleted: false });
   };
 
   const addSavingsLog = (type: "deposit" | "withdraw") => {
@@ -894,8 +924,10 @@ export function App() {
       name: `スタッフ ${code}`,
       taxRate: 10.21,
       otherDeduction: 0,
+      otherAllowance: 0,
       transportPerTrip: 0,
       savingsLogs: [],
+      deleted: false,
     };
     setStaffList((prev) => [...prev, newStaff]);
     setSelectedStaffId(newId);
@@ -1057,6 +1089,7 @@ export function App() {
             if (!normCandidate) return ocrDefaultStaffId;
 
             const exactOrPartial = workingStaff.find((s) => {
+              if (s.deleted) return false;
               const normStaff = normalizeName(s.name);
               if (!normStaff || /^スタッフ\d+$/.test(normStaff)) return false;
               return (
@@ -1067,8 +1100,8 @@ export function App() {
             });
             if (exactOrPartial) return exactOrPartial.id;
 
-            const placeholderIdx = workingStaff.findIndex((s) =>
-              /^スタッフ\s*\d+$/.test(s.name.trim())
+            const placeholderIdx = workingStaff.findIndex(
+              (s) => !s.deleted && /^スタッフ\s*\d+$/.test(s.name.trim())
             );
             if (placeholderIdx !== -1) {
               const updated = {
@@ -1087,8 +1120,10 @@ export function App() {
               name: candidateRaw,
               taxRate: 10.21,
               otherDeduction: 0,
+              otherAllowance: 0,
               transportPerTrip: 0,
               savingsLogs: [],
+              deleted: false,
             };
             workingStaff = [...workingStaff, newStaff];
             return newStaff.id;
@@ -1209,6 +1244,7 @@ export function App() {
       "20:30以降分",
       "給与小計",
       "交通費合計",
+      "その他手当",
       "税金控除",
       "その他控除",
       "手取り目安",
@@ -1225,6 +1261,7 @@ export function App() {
         s.lateMin,
         s.grossWage,
         s.transportTotal,
+        s.allowanceAmount,
         s.taxAmount,
         s.deductionAmount,
         s.netWage,
@@ -1267,6 +1304,7 @@ export function App() {
 
   const dailyOcrShifts = useMemo(() => {
     const filtered = calculatedShifts.filter((r) => {
+      if (r.staff.deleted) return false;
       if (!r.date.startsWith(targetMonthPrefix)) return false;
       return matchesPeriod(r.date, r.cardDay, periodFilter, targetMonthPrefix);
     });
@@ -1313,6 +1351,7 @@ export function App() {
     const second = monthRows.filter((r) =>
       matchesPeriod(r.date, r.cardDay, "second-half", targetMonthPrefix)
     );
+    const allowanceAmount = Math.max(0, Number(selectedStaff.otherAllowance) || 0);
     const calcStaffBucket = (rows: typeof monthRows) => {
       const baseMin = rows.reduce((acc, r) => acc + r.calc.baseMin, 0);
       const lateMin = rows.reduce((acc, r) => acc + r.calc.lateMin, 0);
@@ -1324,7 +1363,8 @@ export function App() {
       const netWage = Math.max(
         0,
         grossWage +
-          transportTotal -
+          transportTotal +
+          allowanceAmount -
           taxAmount -
           Math.max(0, selectedStaff.otherDeduction)
       );
@@ -1355,6 +1395,7 @@ export function App() {
         totalMin: 0,
         grossWage: 0,
         transportTotal: 0,
+        allowanceAmount: 0,
         taxAmount: 0,
         deductionAmount: 0,
         netWage: 0,
@@ -1445,7 +1486,7 @@ export function App() {
               </span>
             )}
             <span className="hidden sm:inline-block px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold whitespace-nowrap">
-              登録 {staffList.length}名
+              登録 {activeStaffList.length}名
             </span>
           </div>
         </div>
@@ -1471,7 +1512,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-            2. 全スタッフのページ（{staffList.length}名）
+            2. 全スタッフのページ（{activeStaffList.length}名）
           </button>
           <button
             type="button"
@@ -1483,6 +1524,17 @@ export function App() {
             }`}
           >
             3. スタッフそれぞれの設定できるページ
+          </button>
+          <button
+            type="button"
+            onClick={() => setActivePage("deleted-staff")}
+            className={`py-3.5 text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
+              activePage === "deleted-staff"
+                ? "border-emerald-600 text-emerald-700"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            4. 削除済み（{deletedStaffList.length}名）
           </button>
         </nav>
       </header>
@@ -1505,90 +1557,95 @@ export function App() {
             />
             {renderPeriodTabs()}
           </div>
-          <div className="font-bold text-emerald-800">
-            表示中の手取り合計：¥{grandTotals.netWage.toLocaleString()}
-          </div>
+          {activePage !== "staff-settings" && (
+            <div className="font-bold text-emerald-800">
+              表示中の手取り合計：¥{grandTotals.netWage.toLocaleString()}
+            </div>
+          )}
         </div>
 
-        <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div
-            onClick={() => setPeriodFilter("first-half")}
-            className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
-              periodFilter === "first-half"
-                ? "bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500"
-                : "bg-white border-slate-200 hover:border-emerald-300"
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-emerald-700">
-                前半（{targetMonthLabel} 1〜15日）
-              </span>
-              <span className="text-xs text-slate-500">
-                {monthSplitTotals.firstHalf.shiftCount}件
-              </span>
+        {/* 全体金額カードは 3のページ以外（1・2ページ）でのみ表示 */}
+        {activePage !== "staff-settings" && activePage !== "deleted-staff" && (
+          <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div
+              onClick={() => setPeriodFilter("first-half")}
+              className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
+                periodFilter === "first-half"
+                  ? "bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500"
+                  : "bg-white border-slate-200 hover:border-emerald-300"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-emerald-700">
+                  前半（{targetMonthLabel} 1〜15日）
+                </span>
+                <span className="text-xs text-slate-500">
+                  {monthSplitTotals.firstHalf.shiftCount}件
+                </span>
+              </div>
+              <div className="text-2xl font-extrabold text-slate-900 mt-1.5">
+                ¥{monthSplitTotals.firstHalf.grossWage.toLocaleString()}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                通常 {monthSplitTotals.firstHalf.baseMin}分 ／ 20:30以降{" "}
+                {monthSplitTotals.firstHalf.lateMin}分 ／ 交通費 ¥
+                {monthSplitTotals.firstHalf.transportTotal.toLocaleString()}
+              </div>
             </div>
-            <div className="text-2xl font-extrabold text-slate-900 mt-1.5">
-              ¥{monthSplitTotals.firstHalf.grossWage.toLocaleString()}
-            </div>
-            <div className="text-xs text-slate-500 mt-1">
-              通常 {monthSplitTotals.firstHalf.baseMin}分 ／ 20:30以降{" "}
-              {monthSplitTotals.firstHalf.lateMin}分 ／ 交通費 ¥
-              {monthSplitTotals.firstHalf.transportTotal.toLocaleString()}
-            </div>
-          </div>
 
-          <div
-            onClick={() => setPeriodFilter("second-half")}
-            className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
-              periodFilter === "second-half"
-                ? "bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500"
-                : "bg-white border-slate-200 hover:border-emerald-300"
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-emerald-700">
-                後半（{targetMonthLabel} 16日〜月末）
-              </span>
-              <span className="text-xs text-slate-500">
-                {monthSplitTotals.secondHalf.shiftCount}件
-              </span>
+            <div
+              onClick={() => setPeriodFilter("second-half")}
+              className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
+                periodFilter === "second-half"
+                  ? "bg-emerald-50/70 border-emerald-500 ring-1 ring-emerald-500"
+                  : "bg-white border-slate-200 hover:border-emerald-300"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-emerald-700">
+                  後半（{targetMonthLabel} 16日〜月末）
+                </span>
+                <span className="text-xs text-slate-500">
+                  {monthSplitTotals.secondHalf.shiftCount}件
+                </span>
+              </div>
+              <div className="text-2xl font-extrabold text-slate-900 mt-1.5">
+                ¥{monthSplitTotals.secondHalf.grossWage.toLocaleString()}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                通常 {monthSplitTotals.secondHalf.baseMin}分 ／ 20:30以降{" "}
+                {monthSplitTotals.secondHalf.lateMin}分 ／ 交通費 ¥
+                {monthSplitTotals.secondHalf.transportTotal.toLocaleString()}
+              </div>
             </div>
-            <div className="text-2xl font-extrabold text-slate-900 mt-1.5">
-              ¥{monthSplitTotals.secondHalf.grossWage.toLocaleString()}
-            </div>
-            <div className="text-xs text-slate-500 mt-1">
-              通常 {monthSplitTotals.secondHalf.baseMin}分 ／ 20:30以降{" "}
-              {monthSplitTotals.secondHalf.lateMin}分 ／ 交通費 ¥
-              {monthSplitTotals.secondHalf.transportTotal.toLocaleString()}
-            </div>
-          </div>
 
-          <div
-            onClick={() => setPeriodFilter("all")}
-            className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
-              periodFilter === "all"
-                ? "bg-slate-50 border-slate-400 ring-1 ring-slate-300"
-                : "bg-white border-slate-200 hover:border-slate-300"
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-600">
-                月間合計（{targetMonthLabel}）
-              </span>
-              <span className="text-xs text-slate-500">
-                {monthSplitTotals.fullMonth.shiftCount}件
-              </span>
+            <div
+              onClick={() => setPeriodFilter("all")}
+              className={`cursor-pointer rounded-2xl border p-5 transition-colors ${
+                periodFilter === "all"
+                  ? "bg-slate-50 border-slate-400 ring-1 ring-slate-300"
+                  : "bg-white border-slate-200 hover:border-slate-300"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-600">
+                  月間合計（{targetMonthLabel}）
+                </span>
+                <span className="text-xs text-slate-500">
+                  {monthSplitTotals.fullMonth.shiftCount}件
+                </span>
+              </div>
+              <div className="text-2xl font-extrabold text-emerald-700 mt-1.5">
+                ¥{monthSplitTotals.fullMonth.grossWage.toLocaleString()}
+              </div>
+              <div className="text-xs text-slate-500 mt-1">
+                通常 {monthSplitTotals.fullMonth.baseMin}分 ／ 20:30以降{" "}
+                {monthSplitTotals.fullMonth.lateMin}分 ／ 交通費 ¥
+                {monthSplitTotals.fullMonth.transportTotal.toLocaleString()}
+              </div>
             </div>
-            <div className="text-2xl font-extrabold text-emerald-700 mt-1.5">
-              ¥{monthSplitTotals.fullMonth.grossWage.toLocaleString()}
-            </div>
-            <div className="text-xs text-slate-500 mt-1">
-              通常 {monthSplitTotals.fullMonth.baseMin}分 ／ 20:30以降{" "}
-              {monthSplitTotals.fullMonth.lateMin}分 ／ 交通費 ¥
-              {monthSplitTotals.fullMonth.transportTotal.toLocaleString()}
-            </div>
-          </div>
-        </section>
+          </section>
+        )}
 
         {activePage === "ocr" && (
           <div className="space-y-6">
@@ -1643,7 +1700,7 @@ export function App() {
                     onChange={(e) => setOcrDefaultStaffId(e.target.value)}
                     className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm text-slate-800 focus:outline-none focus:border-emerald-600"
                   >
-                    {staffList.map((s) => (
+                    {activeStaffList.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.code} - {s.name}
                       </option>
@@ -1837,7 +1894,7 @@ export function App() {
                                 }
                                 className="border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white"
                               >
-                                {staffList.map((s) => (
+                                {activeStaffList.map((s) => (
                                   <option key={s.id} value={s.id}>
                                     {s.code} - {s.name}
                                   </option>
@@ -2068,10 +2125,11 @@ export function App() {
                       <th className="py-3 px-3">通常 / 20:30以降</th>
                       <th className="py-3 px-3 text-right">給与小計</th>
                       <th className="py-3 px-3 text-right">交通費</th>
+                      <th className="py-3 px-3 text-right">手当</th>
                       <th className="py-3 px-3 text-right">税金・控除</th>
                       <th className="py-3 px-3 text-right">手取り目安</th>
                       <th className="py-3 px-3 text-right">貯金残高</th>
-                      <th className="py-3 px-3 rounded-tr-lg text-right">個別</th>
+                      <th className="py-3 px-3 rounded-tr-lg text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -2110,6 +2168,11 @@ export function App() {
                         <td className="py-2.5 px-3 text-right text-xs text-slate-700">
                           ¥{item.transportTotal.toLocaleString()}
                         </td>
+                        <td className="py-2.5 px-3 text-right text-xs text-emerald-700">
+                          {item.allowanceAmount > 0
+                            ? `+¥${item.allowanceAmount.toLocaleString()}`
+                            : "¥0"}
+                        </td>
                         <td className="py-2.5 px-3 text-right text-xs text-slate-500">
                           -¥{(item.taxAmount + item.deductionAmount).toLocaleString()}
                         </td>
@@ -2119,13 +2182,20 @@ export function App() {
                         <td className="py-2.5 px-3 text-right text-xs font-bold text-amber-700">
                           ¥{item.savingsBalance.toLocaleString()}
                         </td>
-                        <td className="py-2.5 px-3 text-right">
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => openStaffSettings(item.staff.id)}
-                            className="px-3 py-1 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:border-emerald-600 hover:text-emerald-700"
+                            className="px-3 py-1 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:border-emerald-600 hover:text-emerald-700 mr-1"
                           >
                             設定・勤務
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => softDeleteStaff(item.staff.id)}
+                            className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-semibold text-red-600 hover:bg-red-50"
+                          >
+                            削除
                           </button>
                         </td>
                       </tr>
@@ -2138,607 +2208,675 @@ export function App() {
         )}
 
         {activePage === "staff-settings" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <aside className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-bold text-slate-900">
-                  スタッフ選択（{staffList.length}名）
-                </h2>
+          <div className="space-y-6">
+            {/* プルダウン選択バー */}
+            <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 flex flex-wrap items-end justify-between gap-4">
+              <label className="block text-xs font-semibold text-slate-600 flex-1 min-w-[240px]">
+                スタッフを選択（{activeStaffList.length}名）
+                <select
+                  value={selectedStaff.id}
+                  onChange={(e) => setSelectedStaffId(e.target.value)}
+                  className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2.5 text-sm font-bold text-slate-900 focus:outline-none focus:border-emerald-600"
+                >
+                  {activeStaffList.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.code} - {s.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={addStaffMember}
-                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                  className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
                 >
-                  + 追加
+                  + スタッフ追加
+                </button>
+                <button
+                  type="button"
+                  onClick={() => softDeleteStaff(selectedStaff.id)}
+                  className="px-4 py-2.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-600 text-xs font-bold"
+                >
+                  このスタッフを削除
+                </button>
+              </div>
+            </section>
+
+            {/* 個人サマリー */}
+            <section className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div className="bg-white rounded-xl border border-slate-200 p-4">
+                <div className="text-xs font-bold text-sky-700">
+                  前半（1〜15日）
+                </div>
+                <div className="text-xl font-extrabold text-slate-900 mt-1">
+                  ¥{selectedStaffSplit.firstHalf.grossWage.toLocaleString()}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {selectedStaffSplit.firstHalf.count}回・交通費 ¥
+                  {selectedStaffSplit.firstHalf.transportTotal.toLocaleString()}
+                </div>
+              </div>
+              <div className="bg-white rounded-xl border border-slate-200 p-4">
+                <div className="text-xs font-bold text-emerald-700">
+                  後半（16日〜月末）
+                </div>
+                <div className="text-xl font-extrabold text-slate-900 mt-1">
+                  ¥{selectedStaffSplit.secondHalf.grossWage.toLocaleString()}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {selectedStaffSplit.secondHalf.count}回・交通費 ¥
+                  {selectedStaffSplit.secondHalf.transportTotal.toLocaleString()}
+                </div>
+              </div>
+              <div className="bg-white rounded-xl border border-slate-200 p-4">
+                <div className="text-xs font-bold text-slate-600">
+                  月間手取り目安
+                </div>
+                <div className="text-xl font-extrabold text-emerald-700 mt-1">
+                  ¥{selectedStaffSplit.fullMonth.netWage.toLocaleString()}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {selectedStaffSplit.fullMonth.count}回・交通費・手当込
+                </div>
+              </div>
+              <div className="bg-amber-50/70 rounded-xl border border-amber-200 p-4">
+                <div className="text-xs font-bold text-amber-800">
+                  累計貯金残高
+                </div>
+                <div className="text-xl font-extrabold text-amber-900 mt-1">
+                  ¥{selectedStaffSummary.savingsBalance.toLocaleString()}
+                </div>
+                <div className="text-[11px] text-amber-700 mt-0.5">
+                  履歴 {selectedSavingsLogs.length}件
+                </div>
+              </div>
+            </section>
+
+            {/* 個人設定 */}
+            <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h1 className="text-lg font-bold text-slate-900">
+                    {selectedStaff.name}（{selectedStaff.code}）の設定
+                  </h1>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    数字は全角でも半角に自動変換されます。氏名は全角・半角どちらも使えます。
+                  </p>
+                </div>
+                <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  表示期間 手取り（交通費・手当込）：¥
+                  {selectedStaffSummary.netWage.toLocaleString()}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+                <label className="block text-xs font-semibold text-slate-600">
+                  スタッフ番号
+                  <input
+                    type="text"
+                    value={selectedStaff.code}
+                    onChange={(e) =>
+                      updateStaff(selectedStaff.id, {
+                        code: toHalfWidthAscii(e.target.value),
+                      })
+                    }
+                    className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  氏名
+                  <input
+                    type="text"
+                    value={selectedStaff.name}
+                    onChange={(e) =>
+                      updateStaff(selectedStaff.id, { name: e.target.value })
+                    }
+                    className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  源泉徴収税率（%）
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="10.21"
+                    value={taxRateInput}
+                    onChange={(e) => {
+                      const cleaned = normalizeDecimalInput(e.target.value);
+                      setTaxRateInput(cleaned);
+                      if (cleaned !== "" && !cleaned.endsWith(".")) {
+                        const num = Number(cleaned);
+                        if (!Number.isNaN(num)) {
+                          updateStaff(selectedStaff.id, { taxRate: num });
+                        }
+                      }
+                    }}
+                    onBlur={() => {
+                      const cleaned = normalizeDecimalInput(taxRateInput);
+                      const num =
+                        cleaned === "" || cleaned === "."
+                          ? 0
+                          : Number(cleaned);
+                      const finalNum = Number.isNaN(num) ? 0 : num;
+                      setTaxRateInput(String(finalNum));
+                      updateStaff(selectedStaff.id, { taxRate: finalNum });
+                    }}
+                    className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  その他手当（自由加算・円）
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="0"
+                    value={String(selectedStaff.otherAllowance ?? 0)}
+                    onChange={(e) => {
+                      const cleaned = normalizeIntegerInput(e.target.value);
+                      updateStaff(selectedStaff.id, {
+                        otherAllowance: cleaned === "" ? 0 : Number(cleaned),
+                      });
+                    }}
+                    className="mt-1.5 block w-full border border-emerald-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  その他控除額（円）
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={String(selectedStaff.otherDeduction)}
+                    onChange={(e) => {
+                      const cleaned = normalizeIntegerInput(e.target.value);
+                      updateStaff(selectedStaff.id, {
+                        otherDeduction: cleaned === "" ? 0 : Number(cleaned),
+                      });
+                    }}
+                    className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  交通費（往復1回分・円）※出勤回数に掛け算
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="例: 800"
+                    value={
+                      selectedStaff.transportPerTrip
+                        ? String(selectedStaff.transportPerTrip)
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const cleaned = normalizeIntegerInput(e.target.value);
+                      updateStaff(selectedStaff.id, {
+                        transportPerTrip: cleaned === "" ? 0 : Number(cleaned),
+                      });
+                    }}
+                    className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  通常時給（円/時・任意）
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder={String(DEFAULT_BASE_WAGE)}
+                    value={
+                      selectedStaff.customBaseWage !== undefined
+                        ? String(selectedStaff.customBaseWage)
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const cleaned = normalizeIntegerInput(e.target.value);
+                      updateStaff(selectedStaff.id, {
+                        customBaseWage:
+                          cleaned === "" ? undefined : Number(cleaned),
+                      });
+                    }}
+                    className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-600">
+                  20:30以降時給（円/時・任意）
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder={String(DEFAULT_LATE_WAGE)}
+                    value={
+                      selectedStaff.customLateWage !== undefined
+                        ? String(selectedStaff.customLateWage)
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const cleaned = normalizeIntegerInput(e.target.value);
+                      updateStaff(selectedStaff.id, {
+                        customLateWage:
+                          cleaned === "" ? undefined : Number(cleaned),
+                      });
+                    }}
+                    className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+              </div>
+            </section>
+
+            {/* 貯金管理 */}
+            <section className="bg-white rounded-2xl border border-amber-200/90 shadow-xs p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    貯金管理（現在の残高：
+                    <span className="text-amber-700">
+                      ¥{selectedStaffSummary.savingsBalance.toLocaleString()}
+                    </span>
+                    ）
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    金額は全角でも半角に自動変換されます。メモは全角・半角どちらでも入力できます。
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end bg-amber-50/50 border border-amber-100 rounded-xl p-4">
+                <label className="block text-xs font-semibold text-slate-700">
+                  貯金する額（円）
+                  <div className="flex gap-1.5 mt-1.5">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="例: 10000"
+                      value={depositInput}
+                      onChange={(e) =>
+                        setDepositInput(normalizeIntegerInput(e.target.value))
+                      }
+                      className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addSavingsLog("deposit")}
+                      className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0"
+                    >
+                      貯める
+                    </button>
+                  </div>
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-700">
+                  おろした額（円）
+                  <div className="flex gap-1.5 mt-1.5">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="例: 5000"
+                      value={withdrawInput}
+                      onChange={(e) =>
+                        setWithdrawInput(normalizeIntegerInput(e.target.value))
+                      }
+                      className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addSavingsLog("withdraw")}
+                      className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0"
+                    >
+                      おろす
+                    </button>
+                  </div>
+                </label>
+
+                <label className="block text-xs font-semibold text-slate-700">
+                  メモ（任意）
+                  <input
+                    type="text"
+                    placeholder="例: 12月分"
+                    value={savingsMemo}
+                    onChange={(e) => setSavingsMemo(e.target.value)}
+                    className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+              </div>
+
+              {selectedSavingsLogs.length > 0 && (
+                <div className="max-h-48 overflow-y-auto border border-slate-100 rounded-xl divide-y divide-slate-100 text-xs">
+                  {selectedSavingsLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="flex items-center justify-between px-3.5 py-2"
+                    >
+                      <div className="flex items-center gap-3">
+                        <span className="text-slate-400 font-mono">
+                          {log.date}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold ${
+                            log.type === "deposit"
+                              ? "bg-emerald-50 text-emerald-700"
+                              : "bg-amber-50 text-amber-800"
+                          }`}
+                        >
+                          {log.type === "deposit" ? "+ 貯金" : "- 引出"}
+                        </span>
+                        <span className="text-slate-600">{log.memo}</span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span
+                          className={`font-bold ${
+                            log.type === "deposit"
+                              ? "text-emerald-700"
+                              : "text-amber-700"
+                          }`}
+                        >
+                          {log.type === "deposit" ? "+" : "-"}¥
+                          {log.amount.toLocaleString()}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeSavingsLog(log.id)}
+                          className="text-slate-400 hover:text-red-600"
+                        >
+                          削除
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* 勤務実績 */}
+            <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    {selectedStaff.name} の勤務実績（{selectedStaffShifts.length}回）
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    交通費合計：¥{selectedStaffSummary.transportTotal.toLocaleString()}
+                    （往復 ¥{(selectedStaff.transportPerTrip || 0).toLocaleString()} ×{" "}
+                    {selectedStaffSummary.shiftCount}回）
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => addShiftRow(selectedStaff.id, ocrDate)}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                >
+                  + 勤務を追加
                 </button>
               </div>
 
-              <div className="max-h-[600px] overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-xl">
-                {staffSummaries.map((item) => {
-                  const active = item.staff.id === selectedStaff.id;
-                  return (
-                    <button
-                      key={item.staff.id}
-                      type="button"
-                      onClick={() => setSelectedStaffId(item.staff.id)}
-                      className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between text-sm transition-colors ${
-                        active
-                          ? "bg-emerald-50 text-emerald-900 font-bold"
-                          : item.reviewCount > 0
-                          ? "bg-red-50/70 hover:bg-red-50 text-slate-800"
-                          : "hover:bg-slate-50 text-slate-700"
-                      }`}
-                    >
-                      <span className="truncate">
-                        <span className="font-mono text-xs text-slate-400 mr-2">
-                          {item.staff.code}
-                        </span>
-                        {item.staff.name}
-                      </span>
-                      <span className="text-right ml-2 shrink-0">
-                        <span className="block text-xs font-semibold text-emerald-700">
-                          ¥{item.netWage.toLocaleString()}
-                        </span>
-                        {item.savingsBalance !== 0 && (
-                          <span className="block text-[10px] font-semibold text-amber-700">
-                            貯金 ¥{item.savingsBalance.toLocaleString()}
-                          </span>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </aside>
-
-            <div className="lg:col-span-8 space-y-6">
-              <section className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                <div className="bg-white rounded-xl border border-slate-200 p-4">
-                  <div className="text-xs font-bold text-sky-700">
-                    前半（1〜15日）
-                  </div>
-                  <div className="text-xl font-extrabold text-slate-900 mt-1">
-                    ¥{selectedStaffSplit.firstHalf.grossWage.toLocaleString()}
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {selectedStaffSplit.firstHalf.count}回・交通費 ¥
-                    {selectedStaffSplit.firstHalf.transportTotal.toLocaleString()}
-                  </div>
-                </div>
-                <div className="bg-white rounded-xl border border-slate-200 p-4">
-                  <div className="text-xs font-bold text-emerald-700">
-                    後半（16日〜月末）
-                  </div>
-                  <div className="text-xl font-extrabold text-slate-900 mt-1">
-                    ¥{selectedStaffSplit.secondHalf.grossWage.toLocaleString()}
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {selectedStaffSplit.secondHalf.count}回・交通費 ¥
-                    {selectedStaffSplit.secondHalf.transportTotal.toLocaleString()}
-                  </div>
-                </div>
-                <div className="bg-white rounded-xl border border-slate-200 p-4">
-                  <div className="text-xs font-bold text-slate-600">
-                    月間手取り目安
-                  </div>
-                  <div className="text-xl font-extrabold text-emerald-700 mt-1">
-                    ¥{selectedStaffSplit.fullMonth.netWage.toLocaleString()}
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {selectedStaffSplit.fullMonth.count}回・交通費込
-                  </div>
-                </div>
-                <div className="bg-amber-50/70 rounded-xl border border-amber-200 p-4">
-                  <div className="text-xs font-bold text-amber-800">
-                    累計貯金残高
-                  </div>
-                  <div className="text-xl font-extrabold text-amber-900 mt-1">
-                    ¥{selectedStaffSummary.savingsBalance.toLocaleString()}
-                  </div>
-                  <div className="text-[11px] text-amber-700 mt-0.5">
-                    履歴 {selectedSavingsLogs.length}件
-                  </div>
-                </div>
-              </section>
-
-              <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h1 className="text-lg font-bold text-slate-900">
-                      {selectedStaff.name}（{selectedStaff.code}）の設定
-                    </h1>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      数字は全角でも半角に自動変換されます。氏名は全角・半角どちらも使えます。
-                    </p>
-                  </div>
-                  <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    表示期間 手取り（交通費込）：¥
-                    {selectedStaffSummary.netWage.toLocaleString()}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
-                  <label className="block text-xs font-semibold text-slate-600">
-                    スタッフ番号
-                    <input
-                      type="text"
-                      value={selectedStaff.code}
-                      onChange={(e) =>
-                        updateStaff(selectedStaff.id, {
-                          code: toHalfWidthAscii(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-600">
-                    氏名
-                    <input
-                      type="text"
-                      value={selectedStaff.name}
-                      onChange={(e) =>
-                        updateStaff(selectedStaff.id, { name: e.target.value })
-                      }
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-600">
-                    源泉徴収税率（%）
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      placeholder="10.21"
-                      value={taxRateInput}
-                      onChange={(e) => {
-                        const cleaned = normalizeDecimalInput(e.target.value);
-                        setTaxRateInput(cleaned);
-                        if (cleaned !== "" && !cleaned.endsWith(".")) {
-                          const num = Number(cleaned);
-                          if (!Number.isNaN(num)) {
-                            updateStaff(selectedStaff.id, { taxRate: num });
-                          }
-                        }
-                      }}
-                      onBlur={() => {
-                        const cleaned = normalizeDecimalInput(taxRateInput);
-                        const num =
-                          cleaned === "" || cleaned === "."
-                            ? 0
-                            : Number(cleaned);
-                        const finalNum = Number.isNaN(num) ? 0 : num;
-                        setTaxRateInput(String(finalNum));
-                        updateStaff(selectedStaff.id, { taxRate: finalNum });
-                      }}
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-600">
-                    その他控除額（円）
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={String(selectedStaff.otherDeduction)}
-                      onChange={(e) => {
-                        const cleaned = normalizeIntegerInput(e.target.value);
-                        updateStaff(selectedStaff.id, {
-                          otherDeduction: cleaned === "" ? 0 : Number(cleaned),
-                        });
-                      }}
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-600">
-                    通常時給（円/時・任意）
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      placeholder={String(DEFAULT_BASE_WAGE)}
-                      value={
-                        selectedStaff.customBaseWage !== undefined
-                          ? String(selectedStaff.customBaseWage)
-                          : ""
-                      }
-                      onChange={(e) => {
-                        const cleaned = normalizeIntegerInput(e.target.value);
-                        updateStaff(selectedStaff.id, {
-                          customBaseWage:
-                            cleaned === "" ? undefined : Number(cleaned),
-                        });
-                      }}
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-600">
-                    20:30以降時給（円/時・任意）
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      placeholder={String(DEFAULT_LATE_WAGE)}
-                      value={
-                        selectedStaff.customLateWage !== undefined
-                          ? String(selectedStaff.customLateWage)
-                          : ""
-                      }
-                      onChange={(e) => {
-                        const cleaned = normalizeIntegerInput(e.target.value);
-                        updateStaff(selectedStaff.id, {
-                          customLateWage:
-                            cleaned === "" ? undefined : Number(cleaned),
-                        });
-                      }}
-                      className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-600 md:col-span-3">
-                    交通費（往復1回分・円）※出勤回数に自動で掛け算されます
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      placeholder="例: 800"
-                      value={
-                        selectedStaff.transportPerTrip
-                          ? String(selectedStaff.transportPerTrip)
-                          : ""
-                      }
-                      onChange={(e) => {
-                        const cleaned = normalizeIntegerInput(e.target.value);
-                        updateStaff(selectedStaff.id, {
-                          transportPerTrip: cleaned === "" ? 0 : Number(cleaned),
-                        });
-                      }}
-                      className="mt-1.5 block w-full sm:w-64 border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-                </div>
-              </section>
-
-              <section className="bg-white rounded-2xl border border-amber-200/90 shadow-xs p-6 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-base font-bold text-slate-900">
-                      貯金管理（現在の残高：
-                      <span className="text-amber-700">
-                        ¥{selectedStaffSummary.savingsBalance.toLocaleString()}
-                      </span>
-                      ）
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      金額は全角でも半角に自動変換されます。メモは全角・半角どちらでも入力できます。
-                    </p>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end bg-amber-50/50 border border-amber-100 rounded-xl p-4">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    貯金する額（円）
-                    <div className="flex gap-1.5 mt-1.5">
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        placeholder="例: 10000"
-                        value={depositInput}
-                        onChange={(e) =>
-                          setDepositInput(normalizeIntegerInput(e.target.value))
-                        }
-                        className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => addSavingsLog("deposit")}
-                        className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0"
-                      >
-                        貯める
-                      </button>
-                    </div>
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-700">
-                    おろした額（円）
-                    <div className="flex gap-1.5 mt-1.5">
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        placeholder="例: 5000"
-                        value={withdrawInput}
-                        onChange={(e) =>
-                          setWithdrawInput(normalizeIntegerInput(e.target.value))
-                        }
-                        className="block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => addSavingsLog("withdraw")}
-                        className="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0"
-                      >
-                        おろす
-                      </button>
-                    </div>
-                  </label>
-
-                  <label className="block text-xs font-semibold text-slate-700">
-                    メモ（任意）
-                    <input
-                      type="text"
-                      placeholder="例: 12月分"
-                      value={savingsMemo}
-                      onChange={(e) => setSavingsMemo(e.target.value)}
-                      className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm"
-                    />
-                  </label>
-                </div>
-
-                {selectedSavingsLogs.length > 0 && (
-                  <div className="max-h-48 overflow-y-auto border border-slate-100 rounded-xl divide-y divide-slate-100 text-xs">
-                    {selectedSavingsLogs.map((log) => (
-                      <div
-                        key={log.id}
-                        className="flex items-center justify-between px-3.5 py-2"
-                      >
-                        <div className="flex items-center gap-3">
-                          <span className="text-slate-400 font-mono">
-                            {log.date}
-                          </span>
-                          <span
-                            className={`px-2 py-0.5 rounded font-bold ${
-                              log.type === "deposit"
-                                ? "bg-emerald-50 text-emerald-700"
-                                : "bg-amber-50 text-amber-800"
-                            }`}
-                          >
-                            {log.type === "deposit" ? "+ 貯金" : "- 引出"}
-                          </span>
-                          <span className="text-slate-600">{log.memo}</span>
-                        </div>
-                        <div className="flex items-center gap-3">
-                          <span
-                            className={`font-bold ${
-                              log.type === "deposit"
-                                ? "text-emerald-700"
-                                : "text-amber-700"
-                            }`}
-                          >
-                            {log.type === "deposit" ? "+" : "-"}¥
-                            {log.amount.toLocaleString()}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => removeSavingsLog(log.id)}
-                            className="text-slate-400 hover:text-red-600"
-                          >
-                            削除
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-base font-bold text-slate-900">
-                      {selectedStaff.name} の勤務実績（{selectedStaffShifts.length}回）
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      交通費合計：¥{selectedStaffSummary.transportTotal.toLocaleString()}
-                      （往復 ¥{(selectedStaff.transportPerTrip || 0).toLocaleString()} ×{" "}
-                      {selectedStaffSummary.shiftCount}回）
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => addShiftRow(selectedStaff.id, ocrDate)}
-                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-                  >
-                    + 勤務を追加
-                  </button>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
-                        <th className="py-2.5 px-2 rounded-tl-lg text-center">修正済</th>
-                        <th className="py-2.5 px-2">日</th>
-                        <th className="py-2.5 px-2">日付</th>
-                        <th className="py-2.5 px-2">1:出勤</th>
-                        <th className="py-2.5 px-2">2:休憩入</th>
-                        <th className="py-2.5 px-2">3:休憩出</th>
-                        <th className="py-2.5 px-2">4:退勤</th>
-                        <th className="py-2.5 px-2">休憩(分)</th>
-                        <th className="py-2.5 px-2">計算 / 5列目</th>
-                        <th className="py-2.5 px-2 text-right">交通費</th>
-                        <th className="py-2.5 px-2 text-right">日給</th>
-                        <th className="py-2.5 px-2 rounded-tr-lg text-right">操作</th>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
+                      <th className="py-2.5 px-2 rounded-tl-lg text-center">修正済</th>
+                      <th className="py-2.5 px-2">日</th>
+                      <th className="py-2.5 px-2">日付</th>
+                      <th className="py-2.5 px-2">1:出勤</th>
+                      <th className="py-2.5 px-2">2:休憩入</th>
+                      <th className="py-2.5 px-2">3:休憩出</th>
+                      <th className="py-2.5 px-2">4:退勤</th>
+                      <th className="py-2.5 px-2">休憩(分)</th>
+                      <th className="py-2.5 px-2">計算 / 5列目</th>
+                      <th className="py-2.5 px-2 text-right">交通費</th>
+                      <th className="py-2.5 px-2 text-right">日給</th>
+                      <th className="py-2.5 px-2 rounded-tr-lg text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {selectedStaffShifts.length === 0 ? (
+                      <tr>
+                        <td colSpan={12} className="py-6 text-center text-slate-400 text-xs">
+                          表示期間の勤務データはまだありません。
+                        </td>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {selectedStaffShifts.length === 0 ? (
-                        <tr>
-                          <td colSpan={12} className="py-6 text-center text-slate-400 text-xs">
-                            表示期間の勤務データはまだありません。
+                    ) : (
+                      selectedStaffShifts.map((r) => (
+                        <tr
+                          key={r.id}
+                          className={r.calc.needsReview ? "bg-red-50/80" : ""}
+                        >
+                          <td className="py-2 px-2 text-center">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(r.verified)}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { verified: e.target.checked })
+                              }
+                              className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-2 px-2 text-center font-bold text-xs">
+                            {r.cardDay || "--"}
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="date"
+                              value={r.date}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { date: e.target.value })
+                              }
+                              className="border border-slate-300 rounded-lg px-2 py-1 text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={r.start}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { start: e.target.value })
+                              }
+                              onBlur={(e) =>
+                                handleTimeFieldBlur(r.id, "start", e.target.value)
+                              }
+                              onKeyDown={handleTimeKeyDown}
+                              className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={r.breakStart ?? ""}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, {
+                                  breakStart: e.target.value,
+                                })
+                              }
+                              onBlur={(e) =>
+                                handleTimeFieldBlur(
+                                  r.id,
+                                  "breakStart",
+                                  e.target.value
+                                )
+                              }
+                              onKeyDown={handleTimeKeyDown}
+                              placeholder="--:--"
+                              className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={r.breakEnd ?? ""}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, {
+                                  breakEnd: e.target.value,
+                                })
+                              }
+                              onBlur={(e) =>
+                                handleTimeFieldBlur(
+                                  r.id,
+                                  "breakEnd",
+                                  e.target.value
+                                )
+                              }
+                              onKeyDown={handleTimeKeyDown}
+                              placeholder="--:--"
+                              className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={r.end}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, { end: e.target.value })
+                              }
+                              onBlur={(e) =>
+                                handleTimeFieldBlur(r.id, "end", e.target.value)
+                              }
+                              onKeyDown={handleTimeKeyDown}
+                              className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={String(r.calc.effectiveBreakMin)}
+                              onChange={(e) => {
+                                const cleaned = normalizeIntegerInput(e.target.value);
+                                updateShiftRow(r.id, {
+                                  breakStart: "",
+                                  breakEnd: "",
+                                  breakMinutes: cleaned === "" ? 0 : Number(cleaned),
+                                });
+                              }}
+                              className="border border-slate-300 rounded-lg px-2 py-1 w-14 text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-2 text-xs whitespace-nowrap">
+                            <span className="font-bold text-slate-900">
+                              {r.calc.computedHHMM}
+                            </span>{" "}
+                            /{" "}
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={r.printedWorkTime ?? ""}
+                              onChange={(e) =>
+                                updateShiftRow(r.id, {
+                                  printedWorkTime: e.target.value,
+                                })
+                              }
+                              onBlur={(e) =>
+                                handleTimeFieldBlur(
+                                  r.id,
+                                  "printedWorkTime",
+                                  e.target.value
+                                )
+                              }
+                              onKeyDown={handleTimeKeyDown}
+                              placeholder="5列目"
+                              className="border border-slate-300 rounded px-1.5 py-0.5 w-14 text-xs bg-white"
+                            />
+                          </td>
+                          <td className="py-2 px-2 text-right text-xs text-slate-700 whitespace-nowrap">
+                            ¥{r.transportFee.toLocaleString()}
+                          </td>
+                          <td className="py-2 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
+                            ¥{r.calc.wage.toLocaleString()}
+                          </td>
+                          <td className="py-2 px-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() => removeShiftRow(r.id)}
+                              className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
+                            >
+                              削除
+                            </button>
                           </td>
                         </tr>
-                      ) : (
-                        selectedStaffShifts.map((r) => (
-                          <tr
-                            key={r.id}
-                            className={r.calc.needsReview ? "bg-red-50/80" : ""}
-                          >
-                            <td className="py-2 px-2 text-center">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(r.verified)}
-                                onChange={(e) =>
-                                  updateShiftRow(r.id, { verified: e.target.checked })
-                                }
-                                className="w-4 h-4 accent-emerald-600 cursor-pointer"
-                              />
-                            </td>
-                            <td className="py-2 px-2 text-center font-bold text-xs">
-                              {r.cardDay || "--"}
-                            </td>
-                            <td className="py-2 px-2">
-                              <input
-                                type="date"
-                                value={r.date}
-                                onChange={(e) =>
-                                  updateShiftRow(r.id, { date: e.target.value })
-                                }
-                                className="border border-slate-300 rounded-lg px-2 py-1 text-xs bg-white"
-                              />
-                            </td>
-                            <td className="py-2 px-2">
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                value={r.start}
-                                onChange={(e) =>
-                                  updateShiftRow(r.id, { start: e.target.value })
-                                }
-                                onBlur={(e) =>
-                                  handleTimeFieldBlur(r.id, "start", e.target.value)
-                                }
-                                onKeyDown={handleTimeKeyDown}
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
-                              />
-                            </td>
-                            <td className="py-2 px-2">
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                value={r.breakStart ?? ""}
-                                onChange={(e) =>
-                                  updateShiftRow(r.id, {
-                                    breakStart: e.target.value,
-                                  })
-                                }
-                                onBlur={(e) =>
-                                  handleTimeFieldBlur(
-                                    r.id,
-                                    "breakStart",
-                                    e.target.value
-                                  )
-                                }
-                                onKeyDown={handleTimeKeyDown}
-                                placeholder="--:--"
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
-                              />
-                            </td>
-                            <td className="py-2 px-2">
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                value={r.breakEnd ?? ""}
-                                onChange={(e) =>
-                                  updateShiftRow(r.id, {
-                                    breakEnd: e.target.value,
-                                  })
-                                }
-                                onBlur={(e) =>
-                                  handleTimeFieldBlur(
-                                    r.id,
-                                    "breakEnd",
-                                    e.target.value
-                                  )
-                                }
-                                onKeyDown={handleTimeKeyDown}
-                                placeholder="--:--"
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
-                              />
-                            </td>
-                            <td className="py-2 px-2">
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                value={r.end}
-                                onChange={(e) =>
-                                  updateShiftRow(r.id, { end: e.target.value })
-                                }
-                                onBlur={(e) =>
-                                  handleTimeFieldBlur(r.id, "end", e.target.value)
-                                }
-                                onKeyDown={handleTimeKeyDown}
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-[64px] text-xs bg-white"
-                              />
-                            </td>
-                            <td className="py-2 px-2">
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                value={String(r.calc.effectiveBreakMin)}
-                                onChange={(e) => {
-                                  const cleaned = normalizeIntegerInput(e.target.value);
-                                  updateShiftRow(r.id, {
-                                    breakStart: "",
-                                    breakEnd: "",
-                                    breakMinutes: cleaned === "" ? 0 : Number(cleaned),
-                                  });
-                                }}
-                                className="border border-slate-300 rounded-lg px-2 py-1 w-14 text-xs bg-white"
-                              />
-                            </td>
-                            <td className="py-2 px-2 text-xs whitespace-nowrap">
-                              <span className="font-bold text-slate-900">
-                                {r.calc.computedHHMM}
-                              </span>{" "}
-                              /{" "}
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                value={r.printedWorkTime ?? ""}
-                                onChange={(e) =>
-                                  updateShiftRow(r.id, {
-                                    printedWorkTime: e.target.value,
-                                  })
-                                }
-                                onBlur={(e) =>
-                                  handleTimeFieldBlur(
-                                    r.id,
-                                    "printedWorkTime",
-                                    e.target.value
-                                  )
-                                }
-                                onKeyDown={handleTimeKeyDown}
-                                placeholder="5列目"
-                                className="border border-slate-300 rounded px-1.5 py-0.5 w-14 text-xs bg-white"
-                              />
-                            </td>
-                            <td className="py-2 px-2 text-right text-xs text-slate-700 whitespace-nowrap">
-                              ¥{r.transportFee.toLocaleString()}
-                            </td>
-                            <td className="py-2 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
-                              ¥{r.calc.wage.toLocaleString()}
-                            </td>
-                            <td className="py-2 px-2 text-right">
-                              <button
-                                type="button"
-                                onClick={() => removeShiftRow(r.id)}
-                                className="px-2.5 py-1 rounded-md border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50"
-                              >
-                                削除
-                              </button>
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            </div>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </div>
         )}
 
+        {/* 4. 削除済みスタッフページ */}
+        {activePage === "deleted-staff" && (
+          <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
+            <div>
+              <h1 className="text-lg font-bold text-slate-900">
+                削除済みスタッフ一覧（{deletedStaffList.length}名）
+              </h1>
+              <p className="text-xs text-slate-500 mt-0.5">
+                削除したスタッフのデータ（シフト・過去の給料・貯金履歴）はすべてここに残っています。「戻す」ボタンを押すと通常の一覧に復帰します。
+              </p>
+            </div>
+
+            {deletedStaffList.length === 0 ? (
+              <div className="py-12 text-center text-sm text-slate-400 border border-dashed border-slate-200 rounded-xl">
+                削除済みのスタッフはいません。
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-500 bg-slate-50/70">
+                      <th className="py-3 px-3 rounded-tl-lg">番号</th>
+                      <th className="py-3 px-3">氏名</th>
+                      <th className="py-3 px-3 text-right">残っている勤務件数</th>
+                      <th className="py-3 px-3 text-right">貯金残高</th>
+                      <th className="py-3 px-3 rounded-tr-lg text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {deletedStaffList.map((staff) => {
+                      const savedShiftCount = shifts.filter(
+                        (sh) => sh.staffId === staff.id
+                      ).length;
+                      return (
+                        <tr key={staff.id} className="hover:bg-slate-50/60">
+                          <td className="py-3 px-3 font-mono text-xs text-slate-500">
+                            {staff.code}
+                          </td>
+                          <td className="py-3 px-3 font-bold text-slate-800">
+                            {staff.name}
+                          </td>
+                          <td className="py-3 px-3 text-right text-slate-600">
+                            {savedShiftCount}件
+                          </td>
+                          <td className="py-3 px-3 text-right font-bold text-amber-700">
+                            ¥{calcSavingsBalance(staff).toLocaleString()}
+                          </td>
+                          <td className="py-3 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => restoreStaff(staff.id)}
+                              className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                            >
+                              戻す
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：Supabaseクラウド自動同期・同日自動統合・15日締め・交通費・貯金管理対応。</span>
+          <span>毎日処理用：Supabaseクラウド自動同期・同日自動統合・15日締め・交通費・手当・貯金管理対応。</span>
           <button
             type="button"
             onClick={resetAllData}
