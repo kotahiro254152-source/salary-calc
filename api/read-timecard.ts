@@ -18,32 +18,18 @@ export default async function handler(req: any, res: any) {
     const fallbackHalf = cardHalf === 'first' ? 'first' : 'second';
 
     const prompt = `
-あなたはタイムカード（VTカード）を正確に読み取るOCRアシスタントです。
-画像から「氏名」「期間（first / second）」「表の全行」を読み取り、JSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
+あなたはタイムカード（VTカード）のOCR専門AIです。
+画像から「氏名」「cardHalf（first または second）」「打刻がある行の配列（shifts）」だけをJSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
 
-【超重要1：前半・後半の自動判定】
-- カード上部の「左側」に「後半」と印字 → "cardHalf": "second"（16日〜31日の16行）
-- カード上部の「右側」に「前半」と印字 → "cardHalf": "first"（1日〜15日の15行）
+【超重要1：前半・後半の判定】
+- カード上部の「左側」に「後半」と印字 → "cardHalf": "second"
+- カード上部の「右側」に「前半」と印字 → "cardHalf": "first"
 
-【超重要2：行ズレを絶対に起こさない数え方】
-ヘッダー「1 2 3 4 5 6」のすぐ下の緑色の枠線は、上から1行目〜16行目（前半なら15行目）まで固定の日付になっています。
-- 1行目 = 16日（前半なら1日）
-- 2行目 = 17日（前半なら2日）
-- 3行目 = 18日（前半なら3日）
-- 4行目 = 19日（前半なら4日）
-- 5行目 = 20日（前半なら5日）
-- 6行目 = 21日（前半なら6日）
-- 7行目 = 22日（前半なら7日）
-- 8行目 = 23日（前半なら8日）
-- 9行目 = 24日（前半なら9日）
-- 10行目 = 25日（前半なら10日）
-- ...以降も1行ずつ続く。
-
-必ず **緑色の罫線で区切られた空行（何も印字されていない行）も1行ずつ数え**、**allRows の配列の要素数が必ず15個または16個になるように全行を出力してください**。
-打刻がない空行は start:"", end:"" にしてください。絶対に空行を省略したり詰めたりしてはいけません。
-
-【超重要3：各行の横向き数字（printedDay）】
-各打刻時刻（例：08:32、19:23）のすぐ左横に、90度回転して小さく印字されている数字が読めれば \`printedDay\` に半角数字で入れてください。読めなければ "" のままで構いません。
+【超重要2：日にち（printedDay）の読み取り】
+- 打刻がない空白の行は出力しないでください。**打刻がある行だけ** を出力してください。
+- 各行の1列目（出勤時刻）の数字（例：08:32、19:23、08:31 など）の**すぐ左端**に、**90度横向き（縦向きに回転）して小さく印字されている2桁の数字** があります（例：16, 20, 22, 23, 25）。
+- その横向きの小さな数字を目視で拡大して読み取り、\`printedDay\` に半角数字で入れてください。
+- **絶対に 16, 17, 18, 19, 20 のように連番で推測してはいけません。** 空行の分だけ日付は飛びます。
 
 【列のルール】
 - 1列目 = 出勤(start)
@@ -57,10 +43,9 @@ export default async function handler(req: any, res: any) {
 {
   "name": "氏名",
   "staffName": "氏名",
-  "cardHalf": "first または second",
-  "allRows": [
+  "cardHalf": "second",
+  "shifts": [
     {
-      "rowIndex": 1,
       "printedDay": "16",
       "start": "08:32",
       "breakStart": "18:00",
@@ -123,36 +108,26 @@ export default async function handler(req: any, res: any) {
     const rawHalf = String(parsed.cardHalf ?? '').trim().toLowerCase();
     const detectedHalf =
       rawHalf === 'first' || rawHalf === 'second' ? rawHalf : fallbackHalf;
-    const actualStartDay = detectedHalf === 'second' ? 16 : 1;
 
-    const rawAllRows = Array.isArray(parsed.allRows)
-      ? parsed.allRows
-      : Array.isArray(parsed.shifts)
+    const rawShifts = Array.isArray(parsed.shifts)
       ? parsed.shifts
+      : Array.isArray(parsed.allRows)
+      ? parsed.allRows
       : [];
 
-    const shifts = rawAllRows
-      .map((row: any, idx: number) => {
+    const shifts = rawShifts
+      .map((row: any) => {
         const start = String(row.start ?? row.in ?? '').trim();
         const end = String(row.end ?? row.out ?? '').trim();
         const breakStart = String(row.breakStart ?? row.breakIn ?? '').trim();
         const breakEnd = String(row.breakEnd ?? row.breakOut ?? '').trim();
         const printedWorkTime = String(row.printedWorkTime ?? row.total ?? '').trim();
 
-        // 1. rowIndex（上から何行目か）を基本の日付にする
-        const rowIndexNum = Number(row.rowIndex) || idx + 1;
-        const calcDay = actualStartDay + rowIndexNum - 1;
-
-        // 2. 横向き数字（printedDay）が正しい範囲で読めていれば優先
+        // 連番計算はせず、AIが読んだ横向き数字（printedDay）をそのまま使う
         const printedDayStr = String(row.printedDay ?? row.day ?? '').replace(/\D/g, '');
         const printedDayNum = Number(printedDayStr);
-
-        let finalDay = String(calcDay);
-        if (detectedHalf === 'first' && printedDayNum >= 1 && printedDayNum <= 15) {
-          finalDay = String(printedDayNum);
-        } else if (detectedHalf === 'second' && printedDayNum >= 16 && printedDayNum <= 31) {
-          finalDay = String(printedDayNum);
-        }
+        const finalDay =
+          printedDayNum >= 1 && printedDayNum <= 31 ? String(printedDayNum) : '';
 
         return {
           staffName: String(row.staffName ?? staffName ?? '').trim(),
