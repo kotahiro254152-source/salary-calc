@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type ShiftEntry = {
   id: string;
@@ -52,6 +52,12 @@ const DEFAULT_BASE_WAGE = 1500;
 const DEFAULT_LATE_WAGE = 2000;
 const LATE_START_MIN = 20 * 60 + 30;
 
+// Supabase 自動同期設定（REST API直接利用・追加インストール不要）
+const SUPABASE_URL = "https://qbfqdrzswwrinchdfpjv.supabase.co";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_MO4305NvX3dDm64CKLzs-A_M-t73n1k";
+const SUPABASE_TABLE = "salary_app_state";
+const SUPABASE_ROW_ID = "main";
+
 /**
  * 全角英数・記号（数字・ピリオド・コロン・ハイフン等）を半角へ変換する共通関数
  */
@@ -66,16 +72,10 @@ function toHalfWidthAscii(raw: string): string {
     .replace(/[ー－−―]/g, "-");
 }
 
-/**
- * 数値専用（整数）：全角数字を半角にして数字以外を除去
- */
 function normalizeIntegerInput(raw: string): string {
   return toHalfWidthAscii(raw).replace(/\D/g, "");
 }
 
-/**
- * 数値専用（小数可）：全角数字・ピリオドを半角にして数字と小数点のみ残す
- */
 function normalizeDecimalInput(raw: string): string {
   const half = toHalfWidthAscii(raw).replace(/[^\d.]/g, "");
   const parts = half.split(".");
@@ -83,9 +83,6 @@ function normalizeDecimalInput(raw: string): string {
   return `${parts[0]}.${parts.slice(1).join("")}`;
 }
 
-/**
- * 全角数字・全角コロンを半角にし、"1018" や "１０：１８" や "930" を "10:18" / "09:30" に整形する
- */
 function normalizeTimeInput(raw: string): string {
   if (!raw) return "";
   const half = toHalfWidthAscii(raw).replace(/\s+/g, "").trim();
@@ -492,58 +489,188 @@ export function App() {
   const [staffFilter, setStaffFilter] = useState<string>("");
   const [dateFilter, setDateFilter] = useState<string>("");
 
+  // クラウド同期ステータス
+  const [syncStatus, setSyncStatus] = useState<
+    "idle" | "loading" | "saving" | "synced" | "error"
+  >("loading");
+  const [syncMessage, setSyncMessage] = useState<string>("クラウド接続中...");
+  const hasLoadedCloudRef = useRef<boolean>(false);
+  const skipNextSaveRef = useRef<boolean>(false);
+
+  const saveToSupabase = useCallback(async (payload: PersistedState) => {
+    try {
+      setSyncStatus("saving");
+      setSyncMessage("クラウド保存中...");
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`,
+        {
+          method: "POST",
+          headers: {
+            apikey: SUPABASE_PUBLISHABLE_KEY,
+            Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+            "Content-Type": "application/json",
+            Prefer: "resolution=merge-duplicates",
+          },
+          body: JSON.stringify({
+            id: SUPABASE_ROW_ID,
+            data: payload,
+            updated_at: new Date().toISOString(),
+          }),
+        }
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      setSyncStatus("synced");
+      setSyncMessage("☁ クラウド同期済");
+    } catch {
+      setSyncStatus("error");
+      setSyncMessage("同期エラー（オフライン保存中）");
+    }
+  }, []);
+
+  const loadFromSupabase = useCallback(
+    async (pushIfEmpty = false) => {
+      try {
+        setSyncStatus("loading");
+        setSyncMessage("クラウド読込中...");
+        const res = await fetch(
+          `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&select=data,updated_at`,
+          {
+            method: "GET",
+            headers: {
+              apikey: SUPABASE_PUBLISHABLE_KEY,
+              Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+            },
+          }
+        );
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const rows = (await res.json()) as Array<{
+          data?: Partial<PersistedState>;
+        }>;
+        const remote = rows?.[0]?.data;
+
+        if (remote && Array.isArray(remote.staffList) && remote.staffList.length > 0) {
+          skipNextSaveRef.current = true;
+          const nextStaff = remote.staffList;
+          const nextShifts = Array.isArray(remote.shifts)
+            ? mergeDuplicateSameDateRows(remote.shifts)
+            : [];
+          setStaffList(nextStaff);
+          setShifts(nextShifts);
+          if (
+            typeof remote.selectedStaffId === "string" &&
+            nextStaff.some((s) => s.id === remote.selectedStaffId)
+          ) {
+            setSelectedStaffId(remote.selectedStaffId);
+          }
+          if (typeof remote.ocrDate === "string" && remote.ocrDate) {
+            setOcrDate(remote.ocrDate);
+          }
+          if (
+            typeof remote.ocrDefaultStaffId === "string" &&
+            nextStaff.some((s) => s.id === remote.ocrDefaultStaffId)
+          ) {
+            setOcrDefaultStaffId(remote.ocrDefaultStaffId);
+          }
+          setSyncStatus("synced");
+          setSyncMessage("☁ クラウド同期済");
+        } else if (pushIfEmpty) {
+          // クラウドにまだデータがない初回は、この端末のデータをアップロード
+          await saveToSupabase({
+            staffList: initial.staffList,
+            shifts: initial.shifts,
+            selectedStaffId: initial.selectedStaffId,
+            ocrDate: initial.ocrDate,
+            ocrDefaultStaffId: initial.ocrDefaultStaffId,
+          });
+        } else {
+          setSyncStatus("synced");
+          setSyncMessage("☁ クラウド同期済");
+        }
+      } catch {
+        setSyncStatus("error");
+        setSyncMessage("同期エラー（オフライン）");
+      } finally {
+        hasLoadedCloudRef.current = true;
+      }
+    },
+    [initial, saveToSupabase]
+  );
+
+  // 初回起動時にクラウドから最新データを自動取得
+  useEffect(() => {
+    loadFromSupabase(true);
+  }, [loadFromSupabase]);
+
+  // localStorage自動保存（4MB上限自動整理）＋ Supabaseへ自動保存（0.8秒デバウンス）
   useEffect(() => {
     const MAX_STORAGE_BYTES = 4 * 1024 * 1024;
+    let safeShifts = [...shifts];
 
-    const saveWithAutoPrune = () => {
-      let safeShifts = [...shifts];
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const payload: PersistedState = {
+        staffList,
+        shifts: safeShifts,
+        selectedStaffId,
+        ocrDate,
+        ocrDefaultStaffId,
+      };
+      const json = JSON.stringify(payload);
+      const bytes = new Blob([json]).size;
 
-      for (let attempt = 0; attempt < 50; attempt++) {
-        const payload: PersistedState = {
-          staffList,
-          shifts: safeShifts,
-          selectedStaffId,
-          ocrDate,
-          ocrDefaultStaffId,
-        };
-        const json = JSON.stringify(payload);
-        const bytes = new Blob([json]).size;
-
-        if (bytes <= MAX_STORAGE_BYTES) {
-          try {
-            localStorage.setItem(STORAGE_KEY, json);
-            if (safeShifts.length < shifts.length) {
-              setShifts(safeShifts);
-              setOcrStatus(
-                `保存容量の上限に近づいたため、古いデータ ${
-                  shifts.length - safeShifts.length
-                }件 を自動削除しました。`
-              );
-            }
-            return;
-          } catch {
-            // さらに削除して再試行
+      if (bytes <= MAX_STORAGE_BYTES) {
+        try {
+          localStorage.setItem(STORAGE_KEY, json);
+          if (safeShifts.length < shifts.length) {
+            setShifts(safeShifts);
+            setOcrStatus(
+              `保存容量の上限に近づいたため、古いデータ ${
+                shifts.length - safeShifts.length
+              }件 を自動削除しました。`
+            );
           }
+          break;
+        } catch {
+          // さらに削除して再試行
         }
-
-        if (safeShifts.length === 0) return;
-
-        const sortedOldestFirst = [...safeShifts].sort((a, b) =>
-          a.date.localeCompare(b.date)
-        );
-        const removeCount = Math.min(
-          sortedOldestFirst.length,
-          Math.max(50, Math.floor(sortedOldestFirst.length * 0.1))
-        );
-        const removeIds = new Set(
-          sortedOldestFirst.slice(0, removeCount).map((r) => r.id)
-        );
-        safeShifts = safeShifts.filter((r) => !removeIds.has(r.id));
       }
-    };
 
-    saveWithAutoPrune();
-  }, [staffList, shifts, selectedStaffId, ocrDate, ocrDefaultStaffId]);
+      if (safeShifts.length === 0) break;
+
+      const sortedOldestFirst = [...safeShifts].sort((a, b) =>
+        a.date.localeCompare(b.date)
+      );
+      const removeCount = Math.min(
+        sortedOldestFirst.length,
+        Math.max(50, Math.floor(sortedOldestFirst.length * 0.1))
+      );
+      const removeIds = new Set(
+        sortedOldestFirst.slice(0, removeCount).map((r) => r.id)
+      );
+      safeShifts = safeShifts.filter((r) => !removeIds.has(r.id));
+    }
+
+    if (!hasLoadedCloudRef.current) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      saveToSupabase({
+        staffList,
+        shifts: safeShifts,
+        selectedStaffId,
+        ocrDate,
+        ocrDefaultStaffId,
+      });
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, [staffList, shifts, selectedStaffId, ocrDate, ocrDefaultStaffId, saveToSupabase]);
 
   const targetMonthPrefix = useMemo(() => {
     const [yPart, mPart] = (ocrDate || todayString()).split("-");
@@ -1288,22 +1415,36 @@ export function App() {
   return (
     <div className="min-h-screen bg-[#f8fafc] text-slate-800">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-10">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5">
-            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold text-sm">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold text-sm shrink-0">
               ¥
             </span>
-            <span className="text-lg font-extrabold tracking-tight text-emerald-700">
+            <span className="text-base sm:text-lg font-extrabold tracking-tight text-emerald-700">
               SALARY MANAGER
             </span>
           </div>
-          <div className="flex items-center gap-3 text-xs sm:text-sm text-slate-600 font-medium">
+          <div className="flex items-center gap-2 text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => loadFromSupabase(false)}
+              title="クラウドから最新データを再読み込み"
+              className={`px-2.5 py-1 rounded-full border font-semibold whitespace-nowrap transition-colors ${
+                syncStatus === "error"
+                  ? "bg-amber-50 text-amber-800 border-amber-300"
+                  : syncStatus === "saving" || syncStatus === "loading"
+                  ? "bg-sky-50 text-sky-700 border-sky-200"
+                  : "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
+              }`}
+            >
+              {syncMessage}
+            </button>
             {grandTotals.reviewCount > 0 && (
-              <span className="px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200 font-semibold">
-                照合要確認 {grandTotals.reviewCount}件
+              <span className="px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200 font-semibold whitespace-nowrap">
+                要確認 {grandTotals.reviewCount}件
               </span>
             )}
-            <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+            <span className="hidden sm:inline-block px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold whitespace-nowrap">
               登録 {staffList.length}名
             </span>
           </div>
@@ -2597,7 +2738,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：同日自動統合・修正済チェック優先・15日締め・交通費・貯金管理・全角半角自動変換対応。</span>
+          <span>毎日処理用：Supabaseクラウド自動同期・同日自動統合・15日締め・交通費・貯金管理対応。</span>
           <button
             type="button"
             onClick={resetAllData}
