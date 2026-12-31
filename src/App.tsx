@@ -522,11 +522,11 @@ export function App() {
       }
       setSyncStatus("synced");
       setSyncMessage("☁ クラウド同期済");
-    } catch {
+      } catch (err: any) {
       setSyncStatus("error");
-      setSyncMessage("同期エラー（オフライン保存中）");
+      setSyncMessage(`保存エラー: ${err?.message || "不明"}`);
     }
-  }, []);
+    }, []);
 
   const loadFromSupabase = useCallback(
     async (pushIfEmpty = false) => {
@@ -589,10 +589,11 @@ export function App() {
           setSyncStatus("synced");
           setSyncMessage("☁ クラウド同期済");
         }
-      } catch {
+        } catch (err: any) {
         setSyncStatus("error");
-        setSyncMessage("同期エラー（オフライン）");
+        setSyncMessage(`読込エラー: ${err?.message || "不明"}`);
       } finally {
+
         hasLoadedCloudRef.current = true;
       }
     },
