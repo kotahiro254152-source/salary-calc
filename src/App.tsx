@@ -507,7 +507,6 @@ export function App() {
           method: "POST",
           headers: {
             apikey: SUPABASE_PUBLISHABLE_KEY,
-            Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
             "Content-Type": "application/json",
             Prefer: "resolution=merge-duplicates",
           },
@@ -540,7 +539,7 @@ export function App() {
             method: "GET",
             headers: {
               apikey: SUPABASE_PUBLISHABLE_KEY,
-              Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+
             },
           }
         );
