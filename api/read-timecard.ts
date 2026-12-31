@@ -15,21 +15,26 @@ export default async function handler(req: any, res: any) {
       return res.status(400).json({ error: '画像データがありません' });
     }
 
-    const isSecondHalf = cardHalf === 'second';
-    const startDay = isSecondHalf ? 16 : 1;
-    const totalRows = isSecondHalf ? 16 : 15; // 後半は16〜31日(16行)、前半は1〜15日(15行)
+    const fallbackHalf = cardHalf === 'first' ? 'first' : 'second';
 
     const prompt = `
 あなたはタイムカード（VTカードなど、機械印字および手書き）を正確に読み取るOCRアシスタントです。
-画像から「氏名」「期間（first / second）」「表の全行のデータ（上から1行目〜${totalRows}行目まで）」を読み取り、JSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
+画像から「氏名」「期間（first / second）」「打刻のある各行のデータ」を読み取り、JSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
 
-【超重要：行ズレ防止ルール】
-1. ヘッダー「1 2 3 4 5 6」の**すぐ下の1行目**から順番に、**空行（打刻のない休み行）も含めて必ず1行ずつ配列に入れてください**。
-2. 打刻がない空行（休み行）は、start="" / end="" のまま配列に残してください。**絶対に空行を飛ばしたり詰めたりしないでください。**
-   - 1行目（後半カードなら16日）が空欄なら、rowIndex: 1 を start:"", end:"" として必ず出力してください。
-   - 5行目（後半カードなら20日）が空欄なら、rowIndex: 5 を start:"", end:"" として必ず出力してください。
-3. 各打刻時刻の左端に小さな2桁の日付数字（例：17, 18, 19, 21, 22）が印字されている場合は、その数字を \`printedDay\` に入れてください（読めない・手書きで隠れている場合は ""）。
-4. 推測やダミーの時刻で埋めないでください。画像に実際に印字・手書きされている数字だけを読み取ってください。
+【超重要1：前半・後半の自動判定ルール】
+- タイムカード上部の「左側」に「後半」と印字されている場合 → "cardHalf": "second"（16日〜31日）
+- タイムカード上部の「右側」に「前半」と印字されている場合 → "cardHalf": "first"（1日〜15日）
+- 必ず画像上部の印字を見て "first" または "second" を判定してください。
+
+【超重要2：日にち（printedDay）の読み取りルール】
+- 各打刻時刻（例：08:32、19:23、18:00 など）の**すぐ左端に、90度横向き（縦向きに回転）して小さく印字されている数字**（例：16, 17, 20, 22, 23, 25 など）がその行の「日にち」です。
+- **上から順番に 16, 17, 18... や 1, 2, 3... のように連番で推測しないでください。** 必ず各行の時刻の左横にある横向きの小さな数字を1つずつ目視で読み取り、\`printedDay\` に半角数字（例："16", "20", "22"）で入れてください。
+- どうしても読めない・手書きで隠れている場合のみ "" にし、その場合は \`rowIndex\`（ヘッダー「1 2 3 4 5 6」のすぐ下の行を1とした行数）が正しい位置になるよう空行も含めて数えてください。
+
+【超重要3：空行の扱い】
+- ヘッダー「1 2 3 4 5 6」のすぐ下の1行目から順番に、空行（打刻のない休み行）も含めて \`rowIndex\` を1から数えて出力してください。
+- 打刻がない空行は start="" / end="" にしてください。
+- 推測やダミーの時刻で埋めないでください。
 
 【列の読み取りルール】
 - 1列目 = 出勤(start)
@@ -44,23 +49,23 @@ export default async function handler(req: any, res: any) {
 {
   "name": "氏名",
   "staffName": "氏名",
-  "cardHalf": "${isSecondHalf ? 'second' : 'first'}",
+  "cardHalf": "first または second",
   "allRows": [
     {
       "rowIndex": 1,
-      "printedDay": "",
-      "start": "",
-      "breakStart": "",
-      "breakEnd": "",
-      "end": "",
-      "printedWorkTime": "",
+      "printedDay": "16",
+      "start": "08:32",
+      "breakStart": "18:00",
+      "breakEnd": "19:03",
+      "end": "22:33",
+      "printedWorkTime": "12:58",
       "handwritten": false
     }
   ]
 }
 `;
 
-// 優先順位の高い順に試す（混雑していたら自動で次のモデルへ）
+    // 優先順位の高い順に試す（混雑していたら自動で次のモデルへ）
     const models = ['gemini-3.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'];
     let data: any = null;
     let lastError = '';
@@ -107,7 +112,9 @@ export default async function handler(req: any, res: any) {
     const parsed = JSON.parse(cleaned);
 
     const staffName = String(parsed.staffName ?? parsed.name ?? '').trim();
-    const detectedHalf = parsed.cardHalf ?? (isSecondHalf ? 'second' : 'first');
+    const rawHalf = String(parsed.cardHalf ?? '').trim().toLowerCase();
+    const detectedHalf =
+      rawHalf === 'first' || rawHalf === 'second' ? rawHalf : fallbackHalf;
     const actualStartDay = detectedHalf === 'second' ? 16 : 1;
 
     const rawAllRows = Array.isArray(parsed.allRows)
@@ -116,7 +123,7 @@ export default async function handler(req: any, res: any) {
       ? parsed.shifts
       : [];
 
-    // サーバー側で「行番号 → 正確な日付」に変換し、打刻のない空行を取り除く
+    // サーバー側で「横向きの印字日付（最優先）→ なければ行番号」に変換し、打刻のない空行を取り除く
     const shifts = rawAllRows
       .map((row: any, idx: number) => {
         const start = String(row.start ?? row.in ?? '').trim();
@@ -125,13 +132,16 @@ export default async function handler(req: any, res: any) {
         const breakEnd = String(row.breakEnd ?? row.breakOut ?? '').trim();
         const printedWorkTime = String(row.printedWorkTime ?? row.total ?? '').trim();
 
-        // 印字された日付数字があれば最優先、なければ rowIndex（上から何行目か）から計算
-        const printedDayStr = String(row.printedDay ?? row.day ?? '').trim();
+        const printedDayStr = String(row.printedDay ?? row.day ?? '').replace(/\D/g, '');
         const printedDayNum = Number(printedDayStr);
         const rowIndexNum = Number(row.rowIndex) || idx + 1;
 
         let finalDay = '';
-        if (printedDayNum >= actualStartDay && printedDayNum <= 31) {
+        if (detectedHalf === 'first' && printedDayNum >= 1 && printedDayNum <= 15) {
+          finalDay = String(printedDayNum);
+        } else if (detectedHalf === 'second' && printedDayNum >= 16 && printedDayNum <= 31) {
+          finalDay = String(printedDayNum);
+        } else if (printedDayNum >= 1 && printedDayNum <= 31) {
           finalDay = String(printedDayNum);
         } else {
           finalDay = String(actualStartDay + rowIndexNum - 1);
@@ -148,7 +158,6 @@ export default async function handler(req: any, res: any) {
           handwritten: Boolean(row.handwritten ?? row.isHandwritten ?? row.isHandwrittenRow),
         };
       })
-      // 出勤も退勤も空の「休み行」をここで除外する
       .filter((r: any) => r.start !== '' || r.end !== '');
 
     return res.status(200).json({
