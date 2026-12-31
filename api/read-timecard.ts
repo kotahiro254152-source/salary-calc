@@ -18,32 +18,40 @@ export default async function handler(req: any, res: any) {
     const fallbackHalf = cardHalf === 'first' ? 'first' : 'second';
 
     const prompt = `
-あなたはタイムカード（VTカードなど、機械印字および手書き）を正確に読み取るOCRアシスタントです。
-画像から「氏名」「期間（first / second）」「打刻のある各行のデータ」を読み取り、JSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
+あなたはタイムカード（VTカード）を正確に読み取るOCRアシスタントです。
+画像から「氏名」「期間（first / second）」「表の全行」を読み取り、JSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
 
-【超重要1：前半・後半の自動判定ルール】
-- タイムカード上部の「左側」に「後半」と印字されている場合 → "cardHalf": "second"（16日〜31日）
-- タイムカード上部の「右側」に「前半」と印字されている場合 → "cardHalf": "first"（1日〜15日）
-- 必ず画像上部の印字を見て "first" または "second" を判定してください。
+【超重要1：前半・後半の自動判定】
+- カード上部の「左側」に「後半」と印字 → "cardHalf": "second"（16日〜31日の16行）
+- カード上部の「右側」に「前半」と印字 → "cardHalf": "first"（1日〜15日の15行）
 
-【超重要2：日にち（printedDay）の読み取りルール】
-- 各打刻時刻（例：08:32、19:23、18:00 など）の**すぐ左端に、90度横向き（縦向きに回転）して小さく印字されている数字**（例：16, 17, 20, 22, 23, 25 など）がその行の「日にち」です。
-- **上から順番に 16, 17, 18... や 1, 2, 3... のように連番で推測しないでください。** 必ず各行の時刻の左横にある横向きの小さな数字を1つずつ目視で読み取り、\`printedDay\` に半角数字（例："16", "20", "22"）で入れてください。
-- どうしても読めない・手書きで隠れている場合のみ "" にし、その場合は \`rowIndex\`（ヘッダー「1 2 3 4 5 6」のすぐ下の行を1とした行数）が正しい位置になるよう空行も含めて数えてください。
+【超重要2：行ズレを絶対に起こさない数え方】
+ヘッダー「1 2 3 4 5 6」のすぐ下の緑色の枠線は、上から1行目〜16行目（前半なら15行目）まで固定の日付になっています。
+- 1行目 = 16日（前半なら1日）
+- 2行目 = 17日（前半なら2日）
+- 3行目 = 18日（前半なら3日）
+- 4行目 = 19日（前半なら4日）
+- 5行目 = 20日（前半なら5日）
+- 6行目 = 21日（前半なら6日）
+- 7行目 = 22日（前半なら7日）
+- 8行目 = 23日（前半なら8日）
+- 9行目 = 24日（前半なら9日）
+- 10行目 = 25日（前半なら10日）
+- ...以降も1行ずつ続く。
 
-【超重要3：空行の扱い】
-- ヘッダー「1 2 3 4 5 6」のすぐ下の1行目から順番に、空行（打刻のない休み行）も含めて \`rowIndex\` を1から数えて出力してください。
-- 打刻がない空行は start="" / end="" にしてください。
-- 推測やダミーの時刻で埋めないでください。
+必ず **緑色の罫線で区切られた空行（何も印字されていない行）も1行ずつ数え**、**allRows の配列の要素数が必ず15個または16個になるように全行を出力してください**。
+打刻がない空行は start:"", end:"" にしてください。絶対に空行を省略したり詰めたりしてはいけません。
 
-【列の読み取りルール】
+【超重要3：各行の横向き数字（printedDay）】
+各打刻時刻（例：08:32、19:23）のすぐ左横に、90度回転して小さく印字されている数字が読めれば \`printedDay\` に半角数字で入れてください。読めなければ "" のままで構いません。
+
+【列のルール】
 - 1列目 = 出勤(start)
 - 2列目 = 休憩開始(breakStart)
 - 3列目 = 休憩終了(breakEnd)
 - 4列目 = 退勤(end)
-- 5列目 = 印字された勤務時間・日計(printedWorkTime) ※絶対に自分で計算しないこと
-- 6列目以降は不明のため無視してください。
-- 手書きの打刻がある行は \`handwritten: true\` にしてください。
+- 5列目 = 印字された勤務時間(printedWorkTime)
+- 6列目以降は無視
 
 【出力JSONフォーマット】
 {
@@ -66,7 +74,7 @@ export default async function handler(req: any, res: any) {
 `;
 
     // 優先順位の高い順に試す（混雑していたら自動で次のモデルへ）
-    const models = ['gemini-3.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'];
+    const models = ['gemini-2.5-pro', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
     let data: any = null;
     let lastError = '';
 
@@ -99,7 +107,7 @@ export default async function handler(req: any, res: any) {
 
       data = await response.json();
       if (response.ok) {
-        break; // 成功したらループを抜ける
+        break;
       }
       lastError = data.error?.message || 'Gemini APIエラー';
     }
@@ -123,7 +131,6 @@ export default async function handler(req: any, res: any) {
       ? parsed.shifts
       : [];
 
-    // サーバー側で「横向きの印字日付（最優先）→ なければ行番号」に変換し、打刻のない空行を取り除く
     const shifts = rawAllRows
       .map((row: any, idx: number) => {
         const start = String(row.start ?? row.in ?? '').trim();
@@ -132,19 +139,19 @@ export default async function handler(req: any, res: any) {
         const breakEnd = String(row.breakEnd ?? row.breakOut ?? '').trim();
         const printedWorkTime = String(row.printedWorkTime ?? row.total ?? '').trim();
 
+        // 1. rowIndex（上から何行目か）を基本の日付にする
+        const rowIndexNum = Number(row.rowIndex) || idx + 1;
+        const calcDay = actualStartDay + rowIndexNum - 1;
+
+        // 2. 横向き数字（printedDay）が正しい範囲で読めていれば優先
         const printedDayStr = String(row.printedDay ?? row.day ?? '').replace(/\D/g, '');
         const printedDayNum = Number(printedDayStr);
-        const rowIndexNum = Number(row.rowIndex) || idx + 1;
 
-        let finalDay = '';
+        let finalDay = String(calcDay);
         if (detectedHalf === 'first' && printedDayNum >= 1 && printedDayNum <= 15) {
           finalDay = String(printedDayNum);
         } else if (detectedHalf === 'second' && printedDayNum >= 16 && printedDayNum <= 31) {
           finalDay = String(printedDayNum);
-        } else if (printedDayNum >= 1 && printedDayNum <= 31) {
-          finalDay = String(printedDayNum);
-        } else {
-          finalDay = String(actualStartDay + rowIndexNum - 1);
         }
 
         return {
