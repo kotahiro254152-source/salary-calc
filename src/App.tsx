@@ -1501,7 +1501,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-            1. 読み取るページ
+1. 読み取るページ
           </button>
           <button
             type="button"
@@ -1512,7 +1512,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-            2. 全スタッフのページ（{activeStaffList.length}名）
+2. 全スタッフのページ（{activeStaffList.length}名）
           </button>
           <button
             type="button"
@@ -1523,7 +1523,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-            3. スタッフそれぞれの設定できるページ
+3. スタッフそれぞれの設定できるページ
           </button>
           <button
             type="button"
@@ -1534,7 +1534,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-            4. 削除済み（{deletedStaffList.length}名）
+4. 削除済み（{deletedStaffList.length}名）
           </button>
         </nav>
       </header>
@@ -2209,14 +2209,17 @@ export function App() {
 
         {activePage === "staff-settings" && (
           <div className="space-y-6">
-            {/* プルダウン選択バー */}
-            <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 flex flex-wrap items-end justify-between gap-4">
-              <label className="block text-xs font-semibold text-slate-600 flex-1 min-w-[240px]">
+            {/* プルダウン選択バー（スマホ対応） */}
+            <section className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+              <label className="block text-xs font-semibold text-slate-600 flex-1 min-w-0">
                 スタッフを選択（{activeStaffList.length}名）
                 <select
-                  value={selectedStaff.id}
+                  value={selectedStaffId}
                   onChange={(e) => setSelectedStaffId(e.target.value)}
-                  className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-2.5 text-sm font-bold text-slate-900 focus:outline-none focus:border-emerald-600"
+                  onInput={(e) =>
+                    setSelectedStaffId((e.target as HTMLSelectElement).value)
+                  }
+                  className="mt-1.5 block w-full border border-slate-300 bg-white rounded-lg px-3 py-3 text-base sm:text-sm font-bold text-slate-900 focus:outline-none focus:border-emerald-600"
                 >
                   {activeStaffList.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -2230,16 +2233,9 @@ export function App() {
                 <button
                   type="button"
                   onClick={addStaffMember}
-                  className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                  className="w-full sm:w-auto px-4 py-3 sm:py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm sm:text-xs font-bold"
                 >
                   + スタッフ追加
-                </button>
-                <button
-                  type="button"
-                  onClick={() => softDeleteStaff(selectedStaff.id)}
-                  className="px-4 py-2.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-600 text-xs font-bold"
-                >
-                  このスタッフを削除
                 </button>
               </div>
             </section>
@@ -2466,6 +2462,17 @@ export function App() {
                     className="mt-1.5 block w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                   />
                 </label>
+              </div>
+
+              {/* 削除ボタンを誤タップ防止のため下部に配置 */}
+              <div className="pt-4 border-t border-slate-100 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => softDeleteStaff(selectedStaff.id)}
+                  className="px-4 py-2 rounded-lg border border-red-200 bg-red-50/50 hover:bg-red-100 text-red-700 text-xs font-bold"
+                >
+                  このスタッフ（{selectedStaff.name}）を削除済みへ移動
+                </button>
               </div>
             </section>
 
