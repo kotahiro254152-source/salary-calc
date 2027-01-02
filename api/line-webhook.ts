@@ -155,7 +155,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           imageBase64,
           mimeType: "image/jpeg",
           baseDate,
-          cardHalf: "second",
         }),
       });
       const ocrData = (await ocrRes.json()) as any;
