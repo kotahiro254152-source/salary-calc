@@ -37,6 +37,7 @@ type StaffProfile = {
   transportPerTrip?: number; // 往復1回の交通費（円）
   savingsLogs?: SavingsLog[]; // 貯金・引出の履歴
   deleted?: boolean; // 削除済みフラグ（データは残す）
+  monthlyCardCodes?: Record<string, string>; // ★例: { "2027-01": "009" } 月ごとの一時的な認識番号
 };
 
 type PageKey = "ocr" | "all-staff" | "staff-settings" | "deleted-staff";
