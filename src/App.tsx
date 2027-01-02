@@ -604,18 +604,28 @@ export function App() {
                 const topName = String(p.staffName || "").trim();
                 const cardCode = String(p.cardCode || "").replace(/\D/g, "");
 
-                // 1. カード番号で名寄せ
+                const ymKey = `${yPart}-${mPart}`; // ★例: "2027-01"（その月だけで判定）
+
+                // 1. その月だけのカード番号（monthlyCardCodes[ymKey]）で名寄せ
                 let matchedId: string | null = null;
                 if (cardCode) {
-                  const byCode = workingStaff.find(
+                  const byMonthCodeIdx = workingStaff.findIndex(
                     (s) =>
                       !s.deleted &&
-                      String(s.code || "").replace(/\D/g, "") === cardCode
+                      String(s.monthlyCardCodes?.[ymKey] || "").replace(/\D/g, "") ===
+                        cardCode
                   );
-                  if (byCode) matchedId = byCode.id;
+                  if (byMonthCodeIdx !== -1) {
+                    const target = workingStaff[byMonthCodeIdx];
+                    // もし相手がまだ仮名「スタッフ 009」のままなら氏名で自動更新
+                    if (topName && /^スタッフ\s*\d+$/.test(target.name.trim())) {
+                      workingStaff[byMonthCodeIdx] = { ...target, name: topName };
+                    }
+                    matchedId = target.id;
+                  }
                 }
 
-                // 2. 2日分以上の打刻時刻が完全一致するスタッフを探す
+                // 2. 補助：2日分以上の打刻時刻が完全一致するスタッフを探す
                 if (!matchedId && p.shifts.length >= 2) {
                   const matchCounts = new Map<string, number>();
                   for (const item of p.shifts) {
@@ -650,11 +660,11 @@ export function App() {
                   if (bestId) matchedId = bestId;
                 }
 
-                // 3. 氏名で名寄せ or 新規作成
+                // 3. 氏名で名寄せ or 新規作成（見つけたら「その月だけの認識番号」を記録）
                 if (!matchedId) {
                   const norm = normalizeName(topName);
                   if (norm) {
-                    const found = workingStaff.find((s) => {
+                    const foundIdx = workingStaff.findIndex((s) => {
                       if (s.deleted) return false;
                       const ns = normalizeName(s.name);
                       return (
@@ -663,22 +673,23 @@ export function App() {
                         (ns === norm || ns.includes(norm) || norm.includes(ns))
                       );
                     });
-                    if (found) {
-                      matchedId = found.id;
+                    if (foundIdx !== -1) {
+                      matchedId = workingStaff[foundIdx].id;
                     } else {
-                      const placeholder = workingStaff.find(
+                      const placeholderIdx = workingStaff.findIndex(
                         (s) => !s.deleted && /^スタッフ\s*\d+$/.test(s.name.trim())
                       );
-                      if (placeholder) {
-                        placeholder.name = topName;
-                        if (cardCode) placeholder.code = cardCode;
-                        matchedId = placeholder.id;
+                      if (placeholderIdx !== -1) {
+                        workingStaff[placeholderIdx] = {
+                          ...workingStaff[placeholderIdx],
+                          name: topName,
+                        };
+                        matchedId = workingStaff[placeholderIdx].id;
                       } else {
-                        const code =
-                          cardCode || String(workingStaff.length + 1).padStart(3, "0");
+                        const nextCode = String(workingStaff.length + 1).padStart(3, "0");
                         const newStaff: StaffProfile = {
                           id: `staff-${Date.now()}-${workingStaff.length}`,
-                          code,
+                          code: nextCode,
                           name: topName,
                           taxRate: 10.21,
                           otherDeduction: 0,
@@ -696,6 +707,19 @@ export function App() {
                   }
                 }
 
+                // ★ 決まったスタッフに「今月（ymKey）だけのカード番号」を保存（スタッフ番号 s.code は変えない）
+                if (matchedId && cardCode) {
+                  const idx = workingStaff.findIndex((s) => s.id === matchedId);
+                  if (idx !== -1) {
+                    const prevMap = workingStaff[idx].monthlyCardCodes || {};
+                    if (prevMap[ymKey] !== cardCode) {
+                      workingStaff[idx] = {
+                        ...workingStaff[idx],
+                        monthlyCardCodes: { ...prevMap, [ymKey]: cardCode },
+                      };
+                    }
+                  }
+                }
                 const incomingRows: ShiftEntry[] = p.shifts.map(
                   (item: any, idx: number) => {
                     const dayStr = String(
