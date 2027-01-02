@@ -19,17 +19,20 @@ export default async function handler(req: any, res: any) {
 
     const prompt = `
 あなたはタイムカード（VTカード）のOCR専門AIです。
-画像から「氏名」「cardHalf（first または second）」「打刻がある行の配列（shifts）」だけをJSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
+画像から「氏名」「cardCode（カード一番下の印字番号）」「cardHalf（first または second）」「打刻がある行の配列（shifts）」だけをJSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
 
-【超重要1：前半・後半の判定】
+【超重要1：カード番号（cardCode）】
+- タイムカードの一番下の右側（QRコードのすぐ上または横）に大きく印字されている3桁の数字（例：034, 037, 033, 022, 038, 002 など）を \`cardCode\` に半角数字で入れてください。
+- 写っていない・読めない場合は "" にしてください。
+
+【超重要2：前半・後半の判定】
 - カード上部の「右側」に「前半」と印字 → "cardHalf": "first"（日付は 1〜15）
 - カード上部の「左側」に「後半」と印字 → "cardHalf": "second"（日付は 16〜31）
 
-【超重要2：日にち（printedDay）の超正確な読み取りルール】
+【超重要3：日にち（printedDay）の超正確な読み取りルール】
 - 打刻がない空白の行は出力しないでください。**打刻がある行だけ** を出力してください。
 - 各行の **1列目（出勤）・2列目（休憩入）・3列目（休憩出）・4列目（退勤）** それぞれの時刻の**すぐ左端**に、**90度横向きに回転して小さく印字されている同じ日付の数字** があります。
 - 1列目だけでなく、**その行にある1〜4列目すべての横向き数字を見比べて、多数決で最も確実な数字** を \`printedDay\` に半角数字で入れてください。
-  （例：1列目が潰れて「8」っぽく見えても、2・3・4列目が「1」に見えれば \`printedDay\` は "1" です）
 - **1番上の行の特別チェック**：ヘッダー「1 2 3 4 5 6」のすぐ真下の1行目に打刻がある場合、前半カードなら必ず \`isTopRow: true\`（= 1日）、後半カードなら \`isTopRow: true\`（= 16日）と判定してください。
 - **絶対に 16, 17, 18, 19, 20 のように連番で推測してはいけません。** 空行の分だけ日付は飛びます。
 
@@ -45,16 +48,17 @@ export default async function handler(req: any, res: any) {
 {
   "name": "氏名",
   "staffName": "氏名",
+  "cardCode": "034",
   "cardHalf": "first または second",
   "shifts": [
     {
       "printedDay": "1",
       "isTopRow": true,
-      "start": "08:33",
-      "breakStart": "14:58",
-      "breakEnd": "15:58",
-      "end": "22:35",
-      "printedWorkTime": "13:02",
+      "start": "10:22",
+      "breakStart": "17:58",
+      "breakEnd": "18:57",
+      "end": "22:37",
+      "printedWorkTime": "11:16",
       "handwritten": false
     }
   ]
@@ -108,6 +112,7 @@ export default async function handler(req: any, res: any) {
     const parsed = JSON.parse(cleaned);
 
     const staffName = String(parsed.staffName ?? parsed.name ?? '').trim();
+    const cardCode = String(parsed.cardCode ?? '').replace(/\D/g, '');
     const rawHalf = String(parsed.cardHalf ?? '').trim().toLowerCase();
     const detectedHalf =
       rawHalf === 'first' || rawHalf === 'second' ? rawHalf : fallbackHalf;
@@ -132,7 +137,6 @@ export default async function handler(req: any, res: any) {
 
         let finalDay = '';
         if (isTopRow) {
-          // 1番上の行（ヘッダー真下）なら前半は1日、後半は16日
           finalDay = detectedHalf === 'first' ? '1' : '16';
         } else if (detectedHalf === 'first' && printedDayNum >= 1 && printedDayNum <= 15) {
           finalDay = String(printedDayNum);
@@ -158,6 +162,7 @@ export default async function handler(req: any, res: any) {
     return res.status(200).json({
       name: staffName,
       staffName,
+      cardCode,
       cardHalf: detectedHalf,
       shifts,
     });
