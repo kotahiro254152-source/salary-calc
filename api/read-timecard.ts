@@ -1,172 +1,159 @@
-// api/read-timecard.ts
-export default async function handler(req: any, res: any) {
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
-  }
+import type { VercelRequest, VercelResponse } from "@vercel/node";
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return res.status(500).json({ error: 'GEMINI_API_KEY が設定されていません' });
+declare const process: { env: Record<string, string | undefined> };
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  if (req.method !== "POST") {
+    return res.status(405).json({ error: "Method not allowed" });
   }
 
   try {
-    const { imageBase64, mimeType, cardHalf } = req.body;
-    if (!imageBase64) {
-      return res.status(400).json({ error: '画像データがありません' });
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(500).json({ error: "GEMINI_API_KEY が設定されていません" });
     }
 
-    const fallbackHalf = cardHalf === 'first' ? 'first' : 'second';
+    const { imageBase64, mimeType = "image/jpeg", baseDate = "", cardHalf = "" } =
+      req.body || {};
+
+    if (!imageBase64) {
+      return res.status(400).json({ error: "画像データがありません" });
+    }
 
     const prompt = `
-あなたはタイムカード（VTカード）のOCR専門AIです。
-画像から「氏名」「cardCode（カード一番下の印字番号）」「cardHalf（first または second）」「打刻がある行の配列（shifts）」だけをJSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
+あなたは日本のタイムカード（VTカード）を正確に読み取る専門AIです。
+以下の絶対ルールに従って画像を解析し、JSONのみを返してください（説明文やMarkdownの\`\`\`は不要）。
 
-【超重要1：カード番号（cardCode）】
-- タイムカードの一番下の右側（QRコードのすぐ上または横）に大きく印字されている3桁の数字（例：034, 037, 033, 022, 038, 002 など）を \`cardCode\` に半角数字で入れてください。
-- 写っていない・読めない場合は "" にしてください。
+【1. 前半 / 後半の判定（最優先）】
+- カードの一番上（右上や左上）にある緑や白のラベルを見て、「前半」か「後半」かを判定してください。
+- 「前半」→ cardHalf: "first"（このカードは必ずその月の 1日 から始まります）
+- 「後半」→ cardHalf: "second"（このカードは必ずその月の 16日 から始まります）
+- 画像から判別できない場合のみ、ヒント "${cardHalf}" を参考にしてください。
 
-【超重要2：前半・後半の判定】
-- カード上部の「右側」に「前半」と印字 → "cardHalf": "first"（日付は 1〜15）
-- カード上部の「左側」に「後半」と印字 → "cardHalf": "second"（日付は 16〜31）
+【2. 氏名と右下3桁のカード番号】
+- staffName: 「氏名」欄に手書きされている名前を読み取ってください（空白は詰めずにそのまま）。
+- cardCode: カードの一番右下に印字されている3桁の数字（例: "009", "022", "034"）を半角数字3桁で読み取ってください。見えなければ "" にしてください。
 
-【超重要3：日にち（printedDay）の超正確な読み取りルール】
-- 打刻がない空白の行は出力しないでください。**打刻がある行だけ** を出力してください。
-- 各行の **1列目（出勤）・2列目（休憩入）・3列目（休憩出）・4列目（退勤）** それぞれの時刻の**すぐ左端**に、**90度横向きに回転して小さく印字されている同じ日付の数字** があります。
-- 1列目だけでなく、**その行にある1〜4列目すべての横向き数字を見比べて、多数決で最も確実な数字** を \`printedDay\` に半角数字で入れてください。
-- **1番上の行の特別チェック**：ヘッダー「1 2 3 4 5 6」のすぐ真下の1行目に打刻がある場合、前半カードなら必ず \`isTopRow: true\`（= 1日）、後半カードなら \`isTopRow: true\`（= 16日）と判定してください。
-- **絶対に 16, 17, 18, 19, 20 のように連番で推測してはいけません。** 空行の分だけ日付は飛びます。
+【3. 日にちの確定（最重要・絶対ルール）】
+- 前半のタイムカードの1行目に書かれている「勤務日数」「実労働合計」「時間外合計」の見出し行は、**絶対に無視し、行数に数えないでください。**
+- 見出し行の**すぐ下のデータ行**を「1行目」として、上から順番に数えてください：
+  - cardHalf が "first"（前半）の場合：
+    - 1行目 = 1日 (day: 1)
+    - 2行目 = 2日 (day: 2)
+    - 3行目 = 3日 (day: 3)
+    - N行目 = N日 (day: N) （最大15日）
+  - cardHalf が "second"（後半）の場合：
+    - 1行目 = 16日 (day: 16)
+    - 2行目 = 17日 (day: 17)
+    - 3行目 = 18日 (day: 18)
+    - N行目 = 15 + N 日 (day: 15 + N) （最大31日）
+- 各枠の左端にある横向きの小さな数字は**補助的にだけ**見て、基本的には上記「上から何行目か」を絶対の正解としてください（例：2行目を14日と誤読しないこと）。
+- 打刻が空欄の行はスキップせず行番号だけ数え、shifts配列には**打刻がある行のみ**を含めてください。
 
-【列のルール】
-- 1列目 = 出勤(start)
-- 2列目 = 休憩開始(breakStart)
-- 3列目 = 休憩終了(breakEnd)
-- 4列目 = 退勤(end)
-- 5列目 = 印字された勤務時間(printedWorkTime)
-- 6列目以降は無視
+【4. 縦の列の意味と検算】
+- 1列目: 出勤時間 (start) ※例 "07:22"
+- 2列目: 休憩開始時間 (breakStart) ※例 "13:44"（空欄なら ""）
+- 3列目: 休憩終了時間 (breakEnd) ※例 "14:55"（空欄なら ""）
+- 4列目: 退勤時間 (end) ※例 "20:04"
+- 5列目: 実労働時間 (printedWorkTime) ※例 "11:31"（空欄なら ""）
+- すべての時刻は半角の "HH:MM" 形式で出力してください。
+- 検算：もし5列目（実労働時間）が印字されている場合、「(退勤 - 出勤) - (休憩終了 - 休憩開始)」と5列目がほぼ一致しているか確認し、1桁違う数字（0と8、3と8、1と7など）があれば画像を見直して正しい方を出力してください。
 
-【出力JSONフォーマット】
+【出力JSON形式】
 {
-  "name": "氏名",
+  "cardHalf": "first" | "second",
   "staffName": "氏名",
-  "cardCode": "034",
-  "cardHalf": "first または second",
+  "cardCode": "009",
   "shifts": [
     {
-      "printedDay": "1",
-      "isTopRow": true,
-      "start": "10:22",
-      "breakStart": "17:58",
-      "breakEnd": "18:57",
-      "end": "22:37",
-      "printedWorkTime": "11:16",
-      "handwritten": false
+      "day": 1,
+      "start": "07:22",
+      "breakStart": "13:44",
+      "breakEnd": "14:55",
+      "end": "20:04",
+      "printedWorkTime": "11:31"
     }
   ]
 }
-`;
+`.trim();
 
-    // 優先順位の高い順に試す（混雑していたら自動で次のモデルへ）
-    const models = ['gemini-2.5-pro', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
-    let data: any = null;
-    let lastError = '';
-
-    for (const model of models) {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  { text: prompt },
-                  {
-                    inline_data: {
-                      mime_type: mimeType || 'image/jpeg',
-                      data: imageBase64,
-                    },
+    const geminiRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                {
+                  inlineData: {
+                    mimeType,
+                    data: imageBase64,
                   },
-                ],
-              },
-            ],
-            generationConfig: {
-              response_mime_type: 'application/json',
+                },
+              ],
             },
-          }),
-        }
-      );
-
-      data = await response.json();
-      if (response.ok) {
-        break;
+          ],
+          generationConfig: {
+            temperature: 0.0,
+            responseMimeType: "application/json",
+          },
+        }),
       }
-      lastError = data.error?.message || 'Gemini APIエラー';
+    );
+
+    const geminiData = (await geminiRes.json()) as any;
+    if (!geminiRes.ok) {
+      return res.status(geminiRes.status).json({
+        error: geminiData?.error?.message || "Gemini API エラー",
+      });
     }
 
-    if (!data?.candidates) {
-      return res.status(500).json({ error: lastError || '全モデルで混雑エラーが発生しました' });
-    }
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-    const cleaned = rawText.replace(/```json|```/g, '').trim();
+    const rawText =
+      geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    const cleaned = rawText.replace(/```json|```/g, "").trim();
     const parsed = JSON.parse(cleaned);
 
-    const staffName = String(parsed.staffName ?? parsed.name ?? '').trim();
-    const cardCode = String(parsed.cardCode ?? '').replace(/\D/g, '');
-    const rawHalf = String(parsed.cardHalf ?? '').trim().toLowerCase();
+    // 念のためのサーバー側補正：前半なら1〜15、後半なら16〜31に収める
     const detectedHalf =
-      rawHalf === 'first' || rawHalf === 'second' ? rawHalf : fallbackHalf;
+      parsed.cardHalf === "first" || parsed.cardHalf === "second"
+        ? parsed.cardHalf
+        : cardHalf === "first"
+        ? "first"
+        : "second";
 
-    const rawShifts = Array.isArray(parsed.shifts)
-      ? parsed.shifts
-      : Array.isArray(parsed.allRows)
-      ? parsed.allRows
+    const shifts = Array.isArray(parsed.shifts)
+      ? parsed.shifts.map((s: any) => {
+          let dayNum = Number(String(s.day ?? "").replace(/\D/g, ""));
+          if (detectedHalf === "second" && dayNum >= 1 && dayNum <= 15) {
+            dayNum += 15;
+          }
+          if (detectedHalf === "first" && dayNum >= 16 && dayNum <= 31) {
+            dayNum -= 15;
+          }
+          return {
+            day: dayNum >= 1 && dayNum <= 31 ? dayNum : "",
+            start: String(s.start ?? "").trim(),
+            breakStart: String(s.breakStart ?? "").trim(),
+            breakEnd: String(s.breakEnd ?? "").trim(),
+            end: String(s.end ?? "").trim(),
+            printedWorkTime: String(s.printedWorkTime ?? "").trim(),
+          };
+        })
       : [];
 
-    const shifts = rawShifts
-      .map((row: any) => {
-        const start = String(row.start ?? row.in ?? '').trim();
-        const end = String(row.end ?? row.out ?? '').trim();
-        const breakStart = String(row.breakStart ?? row.breakIn ?? '').trim();
-        const breakEnd = String(row.breakEnd ?? row.breakOut ?? '').trim();
-        const printedWorkTime = String(row.printedWorkTime ?? row.total ?? '').trim();
-
-        const isTopRow = Boolean(row.isTopRow);
-        const printedDayStr = String(row.printedDay ?? row.day ?? '').replace(/\D/g, '');
-        const printedDayNum = Number(printedDayStr);
-
-        let finalDay = '';
-        if (isTopRow) {
-          finalDay = detectedHalf === 'first' ? '1' : '16';
-        } else if (detectedHalf === 'first' && printedDayNum >= 1 && printedDayNum <= 15) {
-          finalDay = String(printedDayNum);
-        } else if (detectedHalf === 'second' && printedDayNum >= 16 && printedDayNum <= 31) {
-          finalDay = String(printedDayNum);
-        } else if (printedDayNum >= 1 && printedDayNum <= 31) {
-          finalDay = String(printedDayNum);
-        }
-
-        return {
-          staffName: String(row.staffName ?? staffName ?? '').trim(),
-          day: finalDay,
-          start,
-          end,
-          breakStart,
-          breakEnd,
-          printedWorkTime,
-          handwritten: Boolean(row.handwritten ?? row.isHandwritten ?? row.isHandwrittenRow),
-        };
-      })
-      .filter((r: any) => r.start !== '' || r.end !== '');
-
     return res.status(200).json({
-      name: staffName,
-      staffName,
-      cardCode,
+      baseDate,
       cardHalf: detectedHalf,
+      staffName: String(parsed.staffName ?? "").trim(),
+      cardCode: String(parsed.cardCode ?? "").replace(/\D/g, ""),
       shifts,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'サーバーエラー' });
+    return res.status(500).json({
+      error: err?.message || "タイムカード読み取りエラー",
+    });
   }
 }
