@@ -18,7 +18,17 @@ function verifySignature(body: string, signature: string): boolean {
   return hash === signature;
 }
 
-async function replyLineMessage(replyToken: string, text: string) {
+// ★ quoteToken があれば「その画像への引用返信」として送る
+async function replyLineMessage(
+  replyToken: string,
+  text: string,
+  quoteToken?: string
+) {
+  const message: Record<string, any> = { type: "text", text };
+  if (quoteToken) {
+    message.quoteToken = quoteToken;
+  }
+
   await fetch("https://api.line.me/v2/bot/message/reply", {
     method: "POST",
     headers: {
@@ -27,12 +37,12 @@ async function replyLineMessage(replyToken: string, text: string) {
     },
     body: JSON.stringify({
       replyToken,
-      messages: [{ type: "text", text }],
+      messages: [message],
     }),
   });
 }
 
-// ★ここを追加：お疲れ様・ありがとう系の公式スタンプ一覧
+// お疲れ様・ありがとう系の公式スタンプ一覧
 const OTSUKARE_STICKERS = [
   { packageId: "446", stickerId: "1988" }, // ブラウン お辞儀（ありがとう・お疲れ様）
   { packageId: "446", stickerId: "1989" }, // コニー お辞儀
@@ -127,6 +137,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const messageId = String(event.message.id || "");
     const replyToken = String(event.replyToken || "");
+    // ★ 送られてきた画像の引用トークンを取得
+    const quoteToken = event.message?.quoteToken
+      ? String(event.message.quoteToken)
+      : undefined;
 
     try {
       // 1. LINEから画像を取得
@@ -165,9 +179,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           ? `「${failedName}${failedHalf}」のタイムカードから勤務データを読み取れませんでした。もう一度はっきり写った写真を送ってみてください。`
           : `画像${failedHalf}から勤務データを読み取れませんでした（氏名も判別できませんでした）。もう一度はっきり写った写真を送ってみてください。`;
 
-        await replyLineMessage(replyToken, detailMsg);
+        // ★ quoteToken を渡して、失敗した画像そのものにリプライ
+        await replyLineMessage(replyToken, detailMsg, quoteToken);
         continue;
       }
+
       // 3. Supabaseから現在のデータを取得
       const getRes = await fetch(
         `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&select=data`,
@@ -200,7 +216,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         const found = staffList.find((s: any) => {
           const ns = normalizeName(String(s.name || ""));
-          return ns && !/^スタッフ\d+$/.test(ns) && (ns === norm || ns.includes(norm) || norm.includes(ns));
+          return (
+            ns &&
+            !/^スタッフ\d+$/.test(ns) &&
+            (ns === norm || ns.includes(norm) || norm.includes(ns))
+          );
         });
         if (found) return found.id;
 
@@ -227,14 +247,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       };
 
       const [yPart, mPart] = baseDate.split("-");
-      const addedSummaries: string[] = [];
 
       for (let i = 0; i < rawShifts.length; i++) {
         const item = rawShifts[i];
         const staffId = findOrCreateStaffId(
           String(item.staffName ?? item.employeeName ?? item.name ?? "")
         );
-        const dayStr = String(item.day ?? item.dayOfMonth ?? item.cardDay ?? "").replace(/\D/g, "");
+        const dayStr = String(
+          item.day ?? item.dayOfMonth ?? item.cardDay ?? ""
+        ).replace(/\D/g, "");
         const dayNum = Number(dayStr);
         const date =
           dayNum >= 1 && dayNum <= 31
@@ -257,10 +278,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           printedWorkTime: normalizeTime(String(item.printedWorkTime ?? "")),
           verified: false,
         });
-
-        const staffName =
-          staffList.find((s: any) => s.id === staffId)?.name || "不明";
-        addedSummaries.push(`・${staffName} ${date} ${start}〜${end}`);
       }
 
       // 4. Supabaseに保存
@@ -278,12 +295,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }),
       });
 
-      // ★ここを変更：5. LINEに完了返信（ランダムでお疲れ様スタンプを送信）
+      // 5. LINEに完了返信（ランダムでお疲れ様スタンプを送信）
       await replyRandomSticker(replyToken);
     } catch (err: any) {
+      // ★ エラー時も失敗した画像に引用返信する
       await replyLineMessage(
         replyToken,
-        `❌ 読み取りエラーが発生しました: ${err?.message || "不明なエラー"}`
+        `❌ 読み取りエラーが発生しました: ${err?.message || "不明なエラー"}`,
+        quoteToken
       );
     }
   }
