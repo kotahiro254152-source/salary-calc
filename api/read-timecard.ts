@@ -57,6 +57,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 - 4列目: 退勤時間 (end) ※例 "20:04"
 - 5列目: 実労働時間 (printedWorkTime) ※例 "11:31"（空欄なら ""）
 - すべての時刻は半角の "HH:MM" 形式で出力してください。
+- 必ず左から「1枠目=start」「2枠目=breakStart」「3枠目=breakEnd」「4枠目=end」「5枠目=printedWorkTime」の順に5枠すべてを確認すること。
+- もし4枠すべてに時刻が入っているのに2枠目・3枠目を空欄にしたり、2枠目をendに入れたりしては絶対にいけません。
 - 検算：もし5列目（実労働時間）が印字されている場合、「(退勤 - 出勤) - (休憩終了 - 休憩開始)」と5列目がほぼ一致しているか確認し、1桁違う数字（0と8、3と8、1と7など）があれば画像を見直して正しい方を出力してください。
 
 【出力JSON形式】
@@ -78,7 +80,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 `.trim();
 
     const geminiRes = await fetch(
-`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
