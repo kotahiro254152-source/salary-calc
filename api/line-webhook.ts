@@ -151,13 +151,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const rawShifts = Array.isArray(ocrData.shifts) ? ocrData.shifts : [];
       if (rawShifts.length === 0) {
-        await replyLineMessage(
-          replyToken,
-          "画像から勤務データを読み取れませんでした。もう一度はっきり写った写真を送ってみてください。"
-        );
+        const failedName = String(
+          ocrData.staffName ?? ocrData.employeeName ?? ocrData.name ?? ""
+        ).trim();
+        const failedHalf =
+          ocrData.cardHalf === "first"
+            ? "（前半）"
+            : ocrData.cardHalf === "second"
+            ? "（後半）"
+            : "";
+
+        const detailMsg = failedName
+          ? `「${failedName}${failedHalf}」のタイムカードから勤務データを読み取れませんでした。もう一度はっきり写った写真を送ってみてください。`
+          : `画像${failedHalf}から勤務データを読み取れませんでした（氏名も判別できませんでした）。もう一度はっきり写った写真を送ってみてください。`;
+
+        await replyLineMessage(replyToken, detailMsg);
         continue;
       }
-
       // 3. Supabaseから現在のデータを取得
       const getRes = await fetch(
         `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&select=data`,
