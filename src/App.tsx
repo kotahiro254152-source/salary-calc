@@ -13,6 +13,8 @@ type ShiftEntry = {
   printedWorkTime?: string;
   verified?: boolean;
   handwrittenNote?: boolean;
+  specialBaseWage?: number; // ★追加：その日だけの通常時給
+  specialLateWage?: number; // ★追加：その日だけの20:30以降時給
 };
 
 type SavingsLog = {
@@ -255,6 +257,8 @@ function mergeDuplicateSameDateRows(rows: ShiftEntry[]): ShiftEntry[] {
       printedWorkTime: mergedPrinted,
       verified: Boolean(a.verified || b.verified),
       handwrittenNote: Boolean(a.handwrittenNote || b.handwrittenNote),
+      specialBaseWage: primary.specialBaseWage ?? secondary.specialBaseWage,
+      specialLateWage: primary.specialLateWage ?? secondary.specialLateWage,
     };
   }
 
@@ -725,7 +729,16 @@ export function App() {
     return shifts.map((sh) => {
       const staff = staffMap.get(sh.staffId) || selectedStaff;
       const { baseWage, lateWage, transportPerTrip } = getStaffWages(staff);
-      const calc = calcShiftMinutesAndWage(sh, baseWage, lateWage);
+      // ★その日だけの特別時給があれば優先、空欄なら基本時給を使う
+      const effectiveBaseWage =
+        typeof sh.specialBaseWage === "number" && sh.specialBaseWage > 0
+          ? sh.specialBaseWage
+          : baseWage;
+      const effectiveLateWage =
+        typeof sh.specialLateWage === "number" && sh.specialLateWage > 0
+          ? sh.specialLateWage
+          : lateWage;
+      const calc = calcShiftMinutesAndWage(sh, effectiveBaseWage, effectiveLateWage);
       const transportFee = calc.valid ? transportPerTrip : 0;
       return { ...sh, staff, calc, transportFee };
     });
@@ -1501,7 +1514,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-1. 読み取るページ
+            1. 読み取るページ
           </button>
           <button
             type="button"
@@ -1512,7 +1525,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-2. 全スタッフのページ（{activeStaffList.length}名）
+            2. 全スタッフのページ（{activeStaffList.length}名）
           </button>
           <button
             type="button"
@@ -1523,7 +1536,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-3. スタッフそれぞれの設定できるページ
+            3. スタッフそれぞれの設定できるページ
           </button>
           <button
             type="button"
@@ -1534,7 +1547,7 @@ export function App() {
                 : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
           >
-4. 削除済み（{deletedStaffList.length}名）
+            4. 削除済み（{deletedStaffList.length}名）
           </button>
         </nav>
       </header>
@@ -1795,6 +1808,7 @@ export function App() {
                       <th className="py-3 px-2">計算時間</th>
                       <th className="py-3 px-2">5列目</th>
                       <th className="py-3 px-2">照合状態</th>
+                      <th className="py-3 px-2 whitespace-nowrap">特別時給(通常/深夜)</th>
                       <th className="py-3 px-2 text-right">日給</th>
                       <th className="py-3 px-2 rounded-tr-lg text-right">操作</th>
                     </tr>
@@ -1802,7 +1816,7 @@ export function App() {
                   <tbody className="divide-y divide-slate-100">
                     {dailyOcrShifts.length === 0 ? (
                       <tr>
-                        <td colSpan={15} className="py-8 text-center text-slate-400 text-sm">
+                        <td colSpan={16} className="py-8 text-center text-slate-400 text-sm">
                           {periodBadgeLabel} のデータはまだありません。
                         </td>
                       </tr>
@@ -2032,6 +2046,47 @@ export function App() {
                                   一致
                                 </span>
                               )}
+                            </td>
+                            <td className="py-2 px-2 whitespace-nowrap">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  placeholder="通常"
+                                  value={
+                                    r.specialBaseWage !== undefined
+                                      ? String(r.specialBaseWage)
+                                      : ""
+                                  }
+                                  onChange={(e) => {
+                                    const cleaned = normalizeIntegerInput(e.target.value);
+                                    updateShiftRow(r.id, {
+                                      specialBaseWage:
+                                        cleaned === "" ? undefined : Number(cleaned),
+                                    });
+                                  }}
+                                  className="border border-amber-300 rounded-lg px-1.5 py-1 w-14 text-xs bg-white placeholder:text-slate-300"
+                                />
+                                <span className="text-slate-400 text-xs">/</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  placeholder="深夜"
+                                  value={
+                                    r.specialLateWage !== undefined
+                                      ? String(r.specialLateWage)
+                                      : ""
+                                  }
+                                  onChange={(e) => {
+                                    const cleaned = normalizeIntegerInput(e.target.value);
+                                    updateShiftRow(r.id, {
+                                      specialLateWage:
+                                        cleaned === "" ? undefined : Number(cleaned),
+                                    });
+                                  }}
+                                  className="border border-amber-300 rounded-lg px-1.5 py-1 w-14 text-xs bg-white placeholder:text-slate-300"
+                                />
+                              </div>
                             </td>
                             <td className="py-2.5 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
                               ¥{r.calc.wage.toLocaleString()}
@@ -2635,6 +2690,7 @@ export function App() {
                       <th className="py-2.5 px-2">休憩(分)</th>
                       <th className="py-2.5 px-2">計算 / 5列目</th>
                       <th className="py-2.5 px-2 text-right">交通費</th>
+                      <th className="py-2.5 px-2 whitespace-nowrap">特別時給(通常/深夜)</th>
                       <th className="py-2.5 px-2 text-right">日給</th>
                       <th className="py-2.5 px-2 rounded-tr-lg text-right">操作</th>
                     </tr>
@@ -2642,7 +2698,7 @@ export function App() {
                   <tbody className="divide-y divide-slate-100">
                     {selectedStaffShifts.length === 0 ? (
                       <tr>
-                        <td colSpan={12} className="py-6 text-center text-slate-400 text-xs">
+                        <td colSpan={13} className="py-6 text-center text-slate-400 text-xs">
                           表示期間の勤務データはまだありません。
                         </td>
                       </tr>
@@ -2793,6 +2849,47 @@ export function App() {
                           </td>
                           <td className="py-2 px-2 text-right text-xs text-slate-700 whitespace-nowrap">
                             ¥{r.transportFee.toLocaleString()}
+                          </td>
+                          <td className="py-2 px-2 whitespace-nowrap">
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                placeholder="通常"
+                                value={
+                                  r.specialBaseWage !== undefined
+                                    ? String(r.specialBaseWage)
+                                    : ""
+                                }
+                                onChange={(e) => {
+                                  const cleaned = normalizeIntegerInput(e.target.value);
+                                  updateShiftRow(r.id, {
+                                    specialBaseWage:
+                                      cleaned === "" ? undefined : Number(cleaned),
+                                  });
+                                }}
+                                className="border border-amber-300 rounded-lg px-1.5 py-1 w-14 text-xs bg-white placeholder:text-slate-300"
+                              />
+                              <span className="text-slate-400 text-xs">/</span>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                placeholder="深夜"
+                                value={
+                                  r.specialLateWage !== undefined
+                                    ? String(r.specialLateWage)
+                                    : ""
+                                }
+                                onChange={(e) => {
+                                  const cleaned = normalizeIntegerInput(e.target.value);
+                                  updateShiftRow(r.id, {
+                                    specialLateWage:
+                                      cleaned === "" ? undefined : Number(cleaned),
+                                  });
+                                }}
+                                className="border border-amber-300 rounded-lg px-1.5 py-1 w-14 text-xs bg-white placeholder:text-slate-300"
+                              />
+                            </div>
                           </td>
                           <td className="py-2 px-2 text-right font-bold text-slate-900 whitespace-nowrap">
                             ¥{r.calc.wage.toLocaleString()}
