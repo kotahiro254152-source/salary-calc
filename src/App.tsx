@@ -13,8 +13,8 @@ type ShiftEntry = {
   printedWorkTime?: string;
   verified?: boolean;
   handwrittenNote?: boolean;
-  specialBaseWage?: number; // ★追加：その日だけの通常時給
-  specialLateWage?: number; // ★追加：その日だけの20:30以降時給
+  specialBaseWage?: number; // ★その日だけの通常時給
+  specialLateWage?: number; // ★その日だけの20:30以降時給
 };
 
 type SavingsLog = {
@@ -61,6 +61,7 @@ const SUPABASE_URL = "https://qbfqdrzswwrinchdfpjv.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_MO4305NvX3dDm64CKLzs-A_M-t73n1k";
 const SUPABASE_TABLE = "salary_app_state";
 const SUPABASE_ROW_ID = "main";
+const INBOX_TABLE = "line_inbox";
 
 function toHalfWidthAscii(raw: string): string {
   if (!raw) return "";
@@ -561,17 +562,199 @@ export function App() {
         }>;
         const remote = rows?.[0]?.data;
 
-        if (remote && Array.isArray(remote.staffList) && remote.staffList.length > 0) {
-          skipNextSaveRef.current = true;
-          const nextStaff = remote.staffList;
-          const nextShifts = Array.isArray(remote.shifts)
+        let workingStaff: StaffProfile[] =
+          remote && Array.isArray(remote.staffList) && remote.staffList.length > 0
+            ? [...remote.staffList]
+            : [...initial.staffList];
+        let workingShifts: ShiftEntry[] =
+          remote && Array.isArray(remote.shifts)
             ? mergeDuplicateSameDateRows(remote.shifts)
-            : [];
-          setStaffList(nextStaff);
-          setShifts(nextShifts);
+            : [...initial.shifts];
+        let importedCount = 0;
+
+        // ★ line_inbox に溜まったLINE受信データを順番に取り込み（衝突ゼロ）
+        try {
+          const inboxRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/${INBOX_TABLE}?processed=eq.false&order=created_at.asc&select=id,payload`,
+            {
+              method: "GET",
+              headers: { apikey: SUPABASE_PUBLISHABLE_KEY },
+            }
+          );
+          if (inboxRes.ok) {
+            const inboxRows = (await inboxRes.json()) as Array<{
+              id: string;
+              payload?: any;
+            }>;
+            if (Array.isArray(inboxRows) && inboxRows.length > 0) {
+              const normalizeName = (s: string) =>
+                s.replace(/[\s ]+/g, "").replace(/(さん|氏|様)$/g, "").toLowerCase();
+
+              const processedIds: string[] = [];
+
+              for (const row of inboxRows) {
+                const p = row.payload;
+                if (!p || !Array.isArray(p.shifts) || p.shifts.length === 0) {
+                  processedIds.push(row.id);
+                  continue;
+                }
+                const baseDate = String(p.baseDate || todayString());
+                const [yPart, mPart] = baseDate.split("-");
+                const topName = String(p.staffName || "").trim();
+                const cardCode = String(p.cardCode || "").replace(/\D/g, "");
+
+                // 1. カード番号で名寄せ
+                let matchedId: string | null = null;
+                if (cardCode) {
+                  const byCode = workingStaff.find(
+                    (s) =>
+                      !s.deleted &&
+                      String(s.code || "").replace(/\D/g, "") === cardCode
+                  );
+                  if (byCode) matchedId = byCode.id;
+                }
+
+                // 2. 2日分以上の打刻時刻が完全一致するスタッフを探す
+                if (!matchedId && p.shifts.length >= 2) {
+                  const matchCounts = new Map<string, number>();
+                  for (const item of p.shifts) {
+                    const dayStr = String(
+                      item.day ?? item.dayOfMonth ?? item.cardDay ?? ""
+                    ).replace(/\D/g, "");
+                    const dayNum = Number(dayStr);
+                    const date =
+                      dayNum >= 1 && dayNum <= 31
+                        ? `${yPart}-${mPart}-${String(dayNum).padStart(2, "0")}`
+                        : baseDate;
+                    const start = normalizeTimeInput(String(item.start || ""));
+                    const end = normalizeTimeInput(String(item.end || ""));
+                    if (!start || !end) continue;
+                    for (const ex of workingShifts) {
+                      if (ex.date === date && ex.start === start && ex.end === end) {
+                        matchCounts.set(
+                          ex.staffId,
+                          (matchCounts.get(ex.staffId) || 0) + 1
+                        );
+                      }
+                    }
+                  }
+                  let bestId: string | null = null;
+                  let bestCnt = 0;
+                  for (const [sid, cnt] of matchCounts.entries()) {
+                    if (cnt >= 2 && cnt > bestCnt) {
+                      bestCnt = cnt;
+                      bestId = sid;
+                    }
+                  }
+                  if (bestId) matchedId = bestId;
+                }
+
+                // 3. 氏名で名寄せ or 新規作成
+                if (!matchedId) {
+                  const norm = normalizeName(topName);
+                  if (norm) {
+                    const found = workingStaff.find((s) => {
+                      if (s.deleted) return false;
+                      const ns = normalizeName(s.name);
+                      return (
+                        ns &&
+                        !/^スタッフ\d+$/.test(ns) &&
+                        (ns === norm || ns.includes(norm) || norm.includes(ns))
+                      );
+                    });
+                    if (found) {
+                      matchedId = found.id;
+                    } else {
+                      const placeholder = workingStaff.find(
+                        (s) => !s.deleted && /^スタッフ\s*\d+$/.test(s.name.trim())
+                      );
+                      if (placeholder) {
+                        placeholder.name = topName;
+                        if (cardCode) placeholder.code = cardCode;
+                        matchedId = placeholder.id;
+                      } else {
+                        const code =
+                          cardCode || String(workingStaff.length + 1).padStart(3, "0");
+                        const newStaff: StaffProfile = {
+                          id: `staff-${Date.now()}-${workingStaff.length}`,
+                          code,
+                          name: topName,
+                          taxRate: 10.21,
+                          otherDeduction: 0,
+                          otherAllowance: 0,
+                          transportPerTrip: 0,
+                          savingsLogs: [],
+                          deleted: false,
+                        };
+                        workingStaff.push(newStaff);
+                        matchedId = newStaff.id;
+                      }
+                    }
+                  } else {
+                    matchedId = workingStaff[0]?.id || "staff-001";
+                  }
+                }
+
+                const incomingRows: ShiftEntry[] = p.shifts.map(
+                  (item: any, idx: number) => {
+                    const dayStr = String(
+                      item.day ?? item.dayOfMonth ?? item.cardDay ?? ""
+                    ).replace(/\D/g, "");
+                    const dayNum = Number(dayStr);
+                    const date =
+                      dayNum >= 1 && dayNum <= 31
+                        ? `${yPart}-${mPart}-${String(dayNum).padStart(2, "0")}`
+                        : baseDate;
+                    return {
+                      id: `inbox-${row.id}-${idx}`,
+                      staffId: matchedId!,
+                      date,
+                      cardDay: dayNum >= 1 && dayNum <= 31 ? String(dayNum) : "",
+                      start: normalizeTimeInput(String(item.start || "")),
+                      end: normalizeTimeInput(String(item.end || "")),
+                      breakStart: normalizeTimeInput(String(item.breakStart ?? "")),
+                      breakEnd: normalizeTimeInput(String(item.breakEnd ?? "")),
+                      breakMinutes: Number(item.breakMinutes ?? 0),
+                      printedWorkTime: normalizeTimeInput(
+                        String(item.printedWorkTime ?? "")
+                      ),
+                      verified: false,
+                    };
+                  }
+                );
+
+                workingShifts = mergeDuplicateSameDateRows([
+                  ...workingShifts,
+                  ...incomingRows,
+                ]);
+                processedIds.push(row.id);
+                importedCount += incomingRows.length;
+              }
+
+              // 取り込み済みとしてマーク
+              for (const pid of processedIds) {
+                await fetch(`${SUPABASE_URL}/rest/v1/${INBOX_TABLE}?id=eq.${pid}`, {
+                  method: "PATCH",
+                  headers: {
+                    apikey: SUPABASE_PUBLISHABLE_KEY,
+                    "Content-Type": "application/json",
+                  },
+                  body: JSON.stringify({ processed: true }),
+                });
+              }
+            }
+          }
+        } catch {
+          // 受信箱の取り込み失敗時は次回読み込み時に再試行
+        }
+
+        if (remote && Array.isArray(remote.staffList) && remote.staffList.length > 0) {
+          skipNextSaveRef.current = importedCount === 0;
+          setStaffList(workingStaff);
+          setShifts(workingShifts);
           if (
             typeof remote.selectedStaffId === "string" &&
-            nextStaff.some((s) => s.id === remote.selectedStaffId)
+            workingStaff.some((s) => s.id === remote.selectedStaffId)
           ) {
             setSelectedStaffId(remote.selectedStaffId);
           }
@@ -580,16 +763,28 @@ export function App() {
           }
           if (
             typeof remote.ocrDefaultStaffId === "string" &&
-            nextStaff.some((s) => s.id === remote.ocrDefaultStaffId)
+            workingStaff.some((s) => s.id === remote.ocrDefaultStaffId)
           ) {
             setOcrDefaultStaffId(remote.ocrDefaultStaffId);
           }
+
+          if (importedCount > 0) {
+            await saveToSupabase({
+              staffList: workingStaff,
+              shifts: workingShifts,
+              selectedStaffId: remote.selectedStaffId || initial.selectedStaffId,
+              ocrDate: remote.ocrDate || initial.ocrDate,
+              ocrDefaultStaffId:
+                remote.ocrDefaultStaffId || initial.ocrDefaultStaffId,
+            });
+            setOcrStatus(`LINEから届いた勤務データ ${importedCount}件を自動取り込みしました！`);
+          }
           setSyncStatus("synced");
           setSyncMessage("☁ クラウド同期済");
-        } else if (pushIfEmpty) {
+        } else if (pushIfEmpty || importedCount > 0) {
           await saveToSupabase({
-            staffList: initial.staffList,
-            shifts: initial.shifts,
+            staffList: workingStaff,
+            shifts: workingShifts,
             selectedStaffId: initial.selectedStaffId,
             ocrDate: initial.ocrDate,
             ocrDefaultStaffId: initial.ocrDefaultStaffId,
@@ -2980,7 +3175,7 @@ export function App() {
         )}
 
         <footer className="pt-2 pb-6 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>毎日処理用：Supabaseクラウド自動同期・同日自動統合・15日締め・交通費・手当・貯金管理対応。</span>
+          <span>毎日処理用：Supabaseクラウド自動同期・LINE受信箱自動取り込み・同日自動統合・15日締め・交通費・手当・貯金管理対応。</span>
           <button
             type="button"
             onClick={resetAllData}
