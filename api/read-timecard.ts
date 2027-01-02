@@ -22,13 +22,15 @@ export default async function handler(req: any, res: any) {
 画像から「氏名」「cardHalf（first または second）」「打刻がある行の配列（shifts）」だけをJSON形式のみで出力してください。マークダウンの\`\`\`json は付けないでください。
 
 【超重要1：前半・後半の判定】
-- カード上部の「左側」に「後半」と印字 → "cardHalf": "second"
-- カード上部の「右側」に「前半」と印字 → "cardHalf": "first"
+- カード上部の「右側」に「前半」と印字 → "cardHalf": "first"（日付は 1〜15）
+- カード上部の「左側」に「後半」と印字 → "cardHalf": "second"（日付は 16〜31）
 
-【超重要2：日にち（printedDay）の読み取り】
+【超重要2：日にち（printedDay）の超正確な読み取りルール】
 - 打刻がない空白の行は出力しないでください。**打刻がある行だけ** を出力してください。
-- 各行の1列目（出勤時刻）の数字（例：08:32、19:23、08:31 など）の**すぐ左端**に、**90度横向き（縦向きに回転）して小さく印字されている2桁の数字** があります（例：16, 20, 22, 23, 25）。
-- その横向きの小さな数字を目視で拡大して読み取り、\`printedDay\` に半角数字で入れてください。
+- 各行の **1列目（出勤）・2列目（休憩入）・3列目（休憩出）・4列目（退勤）** それぞれの時刻の**すぐ左端**に、**90度横向きに回転して小さく印字されている同じ日付の数字** があります。
+- 1列目だけでなく、**その行にある1〜4列目すべての横向き数字を見比べて、多数決で最も確実な数字** を \`printedDay\` に半角数字で入れてください。
+  （例：1列目が潰れて「8」っぽく見えても、2・3・4列目が「1」に見えれば \`printedDay\` は "1" です）
+- **1番上の行の特別チェック**：ヘッダー「1 2 3 4 5 6」のすぐ真下の1行目に打刻がある場合、前半カードなら必ず \`isTopRow: true\`（= 1日）、後半カードなら \`isTopRow: true\`（= 16日）と判定してください。
 - **絶対に 16, 17, 18, 19, 20 のように連番で推測してはいけません。** 空行の分だけ日付は飛びます。
 
 【列のルール】
@@ -43,15 +45,16 @@ export default async function handler(req: any, res: any) {
 {
   "name": "氏名",
   "staffName": "氏名",
-  "cardHalf": "second",
+  "cardHalf": "first または second",
   "shifts": [
     {
-      "printedDay": "16",
-      "start": "08:32",
-      "breakStart": "18:00",
-      "breakEnd": "19:03",
-      "end": "22:33",
-      "printedWorkTime": "12:58",
+      "printedDay": "1",
+      "isTopRow": true,
+      "start": "08:33",
+      "breakStart": "14:58",
+      "breakEnd": "15:58",
+      "end": "22:35",
+      "printedWorkTime": "13:02",
       "handwritten": false
     }
   ]
@@ -123,11 +126,21 @@ export default async function handler(req: any, res: any) {
         const breakEnd = String(row.breakEnd ?? row.breakOut ?? '').trim();
         const printedWorkTime = String(row.printedWorkTime ?? row.total ?? '').trim();
 
-        // 連番計算はせず、AIが読んだ横向き数字（printedDay）をそのまま使う
+        const isTopRow = Boolean(row.isTopRow);
         const printedDayStr = String(row.printedDay ?? row.day ?? '').replace(/\D/g, '');
         const printedDayNum = Number(printedDayStr);
-        const finalDay =
-          printedDayNum >= 1 && printedDayNum <= 31 ? String(printedDayNum) : '';
+
+        let finalDay = '';
+        if (isTopRow) {
+          // 1番上の行（ヘッダー真下）なら前半は1日、後半は16日
+          finalDay = detectedHalf === 'first' ? '1' : '16';
+        } else if (detectedHalf === 'first' && printedDayNum >= 1 && printedDayNum <= 15) {
+          finalDay = String(printedDayNum);
+        } else if (detectedHalf === 'second' && printedDayNum >= 16 && printedDayNum <= 31) {
+          finalDay = String(printedDayNum);
+        } else if (printedDayNum >= 1 && printedDayNum <= 31) {
+          finalDay = String(printedDayNum);
+        }
 
         return {
           staffName: String(row.staffName ?? staffName ?? '').trim(),
