@@ -3,8 +3,7 @@ import crypto from "crypto";
 
 const SUPABASE_URL = "https://qbfqdrzswwrinchdfpjv.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_MO4305NvX3dDm64CKLzs-A_M-t73n1k";
-const SUPABASE_TABLE = "salary_app_state";
-const SUPABASE_ROW_ID = "main";
+const INBOX_TABLE = "line_inbox";
 
 const LINE_CHANNEL_SECRET = process.env.LINE_CHANNEL_SECRET || "";
 const LINE_CHANNEL_ACCESS_TOKEN = process.env.LINE_CHANNEL_ACCESS_TOKEN || "";
@@ -96,18 +95,6 @@ function todayString(): string {
   return `${y}-${m}-${d}`;
 }
 
-function normalizeTime(raw: string): string {
-  if (!raw) return "";
-  const half = raw
-    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-    .replace(/[：；]/g, ":")
-    .replace(/\s+/g, "")
-    .trim();
-  const m = /^(\d{1,2}):(\d{1,2})$/.exec(half);
-  if (m) return `${m[1].padStart(2, "0")}:${m[2].padStart(2, "0")}`;
-  return half;
-}
-
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== "POST") {
     return res.status(200).send("LINE Webhook is active.");
@@ -143,7 +130,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const imageBase64 = await fetchLineImageBase64(messageId);
       const baseDate = todayString();
 
-      // ★ cardHalf は固定せず、カードから自動判定させる
       const ocrRes = await fetch(ocrUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -178,157 +164,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         continue;
       }
 
-      const getRes = await fetch(
-        `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&select=data`,
-        {
-          headers: { apikey: SUPABASE_PUBLISHABLE_KEY },
-        }
-      );
-      const rows = (await getRes.json()) as Array<{ data?: any }>;
-      const state = rows?.[0]?.data || {
-        staffList: [],
-        shifts: [],
-        selectedStaffId: "staff-001",
-        ocrDate: baseDate,
-        ocrDefaultStaffId: "staff-001",
-      };
+      // ★ 衝突ゼロ：メインデータを上書きせず、line_inbox に1件ずつ追加するだけ
+      const inboxId = `inbox-${messageId || Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 7)}`;
 
-      const staffList = Array.isArray(state.staffList) ? [...state.staffList] : [];
-      const shifts = Array.isArray(state.shifts) ? [...state.shifts] : [];
-      const topName = String(
-        ocrData.staffName ?? ocrData.employeeName ?? ocrData.name ?? ""
-      ).trim();
-      const cardCode = String(ocrData.cardCode ?? "").replace(/\D/g, "");
-      const [yPart, mPart] = baseDate.split("-");
-
-      const normalizeName = (s: string) =>
-        s.replace(/[\s ]+/g, "").replace(/(さん|氏|様)$/g, "").toLowerCase();
-
-      // ★ 1. カード番号で名寄せ
-      let matchedStaffIdByCodeOrTime: string | null = null;
-      if (cardCode) {
-        const byCode = staffList.find(
-          (s: any) =>
-            !s.deleted &&
-            String(s.code || "").replace(/\D/g, "") === cardCode
-        );
-        if (byCode) {
-          matchedStaffIdByCodeOrTime = byCode.id;
-        }
-      }
-
-      // ★ 2. 2日分以上の打刻時刻が完全一致するスタッフを探す（名前が揺れても同一人物と判定）
-      if (!matchedStaffIdByCodeOrTime && rawShifts.length >= 2) {
-        const matchCounts = new Map<string, number>();
-        for (const item of rawShifts) {
-          const dayStr = String(
-            item.day ?? item.dayOfMonth ?? item.cardDay ?? ""
-          ).replace(/\D/g, "");
-          const dayNum = Number(dayStr);
-          const date =
-            dayNum >= 1 && dayNum <= 31
-              ? `${yPart}-${mPart}-${String(dayNum).padStart(2, "0")}`
-              : baseDate;
-          const start = normalizeTime(String(item.start || ""));
-          const end = normalizeTime(String(item.end || ""));
-          if (!start || !end) continue;
-
-          for (const ex of shifts) {
-            if (ex.date === date && ex.start === start && ex.end === end) {
-              matchCounts.set(
-                ex.staffId,
-                (matchCounts.get(ex.staffId) || 0) + 1
-              );
-            }
-          }
-        }
-        let bestId: string | null = null;
-        let bestCount = 0;
-        for (const [sid, cnt] of matchCounts.entries()) {
-          if (cnt >= 2 && cnt > bestCount) {
-            bestCount = cnt;
-            bestId = sid;
-          }
-        }
-        if (bestId) {
-          matchedStaffIdByCodeOrTime = bestId;
-        }
-      }
-
-      const findOrCreateStaffId = (nameRaw: string): string => {
-        if (matchedStaffIdByCodeOrTime) return matchedStaffIdByCodeOrTime;
-
-        const candidate = (nameRaw || topName || "").trim();
-        const norm = normalizeName(candidate);
-        if (!norm) return state.ocrDefaultStaffId || staffList[0]?.id || "staff-001";
-
-        const found = staffList.find((s: any) => {
-          if (s.deleted) return false;
-          const ns = normalizeName(String(s.name || ""));
-          return (
-            ns &&
-            !/^スタッフ\d+$/.test(ns) &&
-            (ns === norm || ns.includes(norm) || norm.includes(ns))
-          );
-        });
-        if (found) return found.id;
-
-        const placeholder = staffList.find(
-          (s: any) => !s.deleted && /^スタッフ\s*\d+$/.test(String(s.name || "").trim())
-        );
-        if (placeholder) {
-          placeholder.name = candidate;
-          if (cardCode) placeholder.code = cardCode;
-          return placeholder.id;
-        }
-
-        const code = cardCode || String(staffList.length + 1).padStart(3, "0");
-        const newStaff = {
-          id: `staff-${Date.now()}-${staffList.length}`,
-          code,
-          name: candidate,
-          taxRate: 10.21,
-          otherDeduction: 0,
-          transportPerTrip: 0,
-          savingsLogs: [],
-        };
-        staffList.push(newStaff);
-        return newStaff.id;
-      };
-
-      for (let i = 0; i < rawShifts.length; i++) {
-        const item = rawShifts[i];
-        const staffId = findOrCreateStaffId(
-          String(item.staffName ?? item.employeeName ?? item.name ?? "")
-        );
-        const dayStr = String(
-          item.day ?? item.dayOfMonth ?? item.cardDay ?? ""
-        ).replace(/\D/g, "");
-        const dayNum = Number(dayStr);
-        const date =
-          dayNum >= 1 && dayNum <= 31
-            ? `${yPart}-${mPart}-${String(dayNum).padStart(2, "0")}`
-            : baseDate;
-
-        const start = normalizeTime(String(item.start || ""));
-        const end = normalizeTime(String(item.end || ""));
-
-        shifts.push({
-          id: `line-${Date.now()}-${i}`,
-          staffId,
-          date,
-          cardDay: dayNum >= 1 && dayNum <= 31 ? String(dayNum) : "",
-          start,
-          end,
-          breakStart: normalizeTime(String(item.breakStart ?? "")),
-          breakEnd: normalizeTime(String(item.breakEnd ?? "")),
-          breakMinutes: Number(item.breakMinutes ?? 0),
-          printedWorkTime: normalizeTime(String(item.printedWorkTime ?? "")),
-          verified: false,
-        });
-      }
-
-      await fetch(`${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`, {
+      const saveRes = await fetch(`${SUPABASE_URL}/rest/v1/${INBOX_TABLE}`, {
         method: "POST",
         headers: {
           apikey: SUPABASE_PUBLISHABLE_KEY,
@@ -336,11 +177,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           Prefer: "resolution=merge-duplicates",
         },
         body: JSON.stringify({
-          id: SUPABASE_ROW_ID,
-          data: { ...state, staffList, shifts },
-          updated_at: new Date().toISOString(),
+          id: inboxId,
+          payload: {
+            baseDate,
+            staffName: String(
+              ocrData.staffName ?? ocrData.employeeName ?? ocrData.name ?? ""
+            ).trim(),
+            cardCode: String(ocrData.cardCode ?? "").replace(/\D/g, ""),
+            cardHalf: String(ocrData.cardHalf ?? ""),
+            shifts: rawShifts,
+          },
+          processed: false,
         }),
       });
+
+      if (!saveRes.ok) {
+        throw new Error(`受信箱保存エラー: HTTP ${saveRes.status}`);
+      }
 
       await replyRandomSticker(replyToken);
     } catch (err: any) {
